@@ -1,21 +1,19 @@
 // EyeCare 護眼 for GNOME Shell (Ubuntu)
 //
 // 整個螢幕變成深色底、柔和的單色字（綠色或琥珀色），像早期的單色螢幕。
-//   - 每個視窗分開判斷：偏亮的視窗（白底文件、網頁）先反轉再上色 → 深底亮字；
-//     偏暗或中間的視窗（深色程式、影片、照片）不反轉，亮度直接對應到顏色深淺
+//   - 自動反轉是「一塊一塊」看的：每個點看它周圍一小塊的亮度，
+//     大片白色的地方（白底文件、網頁）先反轉再上色 → 深底亮字；
+//     深色或中間亮度的地方（深色程式、照片、影片）不反轉，亮度直接對應到顏色深淺
+//   - 不用定時去量視窗亮度，所以不會整個視窗突然對調、一閃一閃
 //   - 頂端列、Dock、桌布等不反轉，只上色
-//   - 亮度可調（預設最亮只到 78%）；判斷有遲滯、切換時慢慢換過去，不會一直閃
+//   - 亮度可調（預設最亮只到 78%）
 //   - Ctrl+Alt+E：快速開關
 //
 // 上色是在顯示卡上做的（每個視窗多畫一次），一般使用感覺不到變慢。
 
-import Cairo from 'cairo';
 import Clutter from 'gi://Clutter';
-import GdkPixbuf from 'gi://GdkPixbuf';
-import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import Meta from 'gi://Meta';
-import Mtk from 'gi://Mtk';
 import Shell from 'gi://Shell';
 import St from 'gi://St';
 
@@ -30,17 +28,29 @@ const MODES = [
     ['綠色', {fg: [0x33, 0xDD, 0x66], bg: [0x0A, 0x10, 0x0A]}],
     ['琥珀色', {fg: [0xFF, 0xB0, 0x00], bg: [0x12, 0x0C, 0x04]}],
 ];
-// 文字反轉：0＝自動（每個視窗看亮度）、1＝全部反轉、2＝都不反轉
+// 文字反轉：0＝自動（大片白色的區塊才反轉）、1＝全部反轉、2＝都不反轉
 const INVERT_MODES = ['自動（建議）', '全部反轉', '都不反轉'];
 const MIN_BRIGHT = 0.3;         // 亮度可以調的範圍（最亮的地方到幾 %），預設 78%
 const MAX_BRIGHT = 1.0;
-const INVERT_ON = 0.58;         // 視窗平均亮度高於這個 → 反轉
-const INVERT_OFF = 0.42;        // 低於這個才換回不反轉（中間不動＝遲滯）
-const CHECK_MS = 700;           // 多久檢查一次視窗亮度
-const CHECKS_PER_TICK = 3;      // 每次最多檢查幾個視窗（視窗很多時輪流檢查）
-const FADE_MS = 250;            // 切換反轉時的淡入淡出
+// 自動反轉：周圍平均亮度從 LOCAL_LO 到 LOCAL_HI 之間，慢慢從「不反轉」變成「反轉」
+const LOCAL_LO = 0.58;
+const LOCAL_HI = 0.68;
+const LOCAL_RADIUS = [5, 11, 18, 26, 36];   // 看周圍多大一塊（像素）：五圈，每圈 12 個點
 const EFFECT_NAME = 'eyecare-tint';
 const TOGGLE_KEY = '<Control><Alt>e';   // 快速開關
+
+function ringSamples() {
+    // 產生著色器裡取樣周圍點的程式碼；每圈錯開角度，免得出現花紋
+    let code = '';
+    LOCAL_RADIUS.forEach((r, ri) => {
+        for (let i = 0; i < 12; i++) {
+            const ang = (i + ri * 0.37) * Math.PI / 6;
+            const dx = (Math.cos(ang) * r).toFixed(2), dy = (Math.sin(ang) * r).toFixed(2);
+            code += `t = texture2D(cogl_sampler0, uv + vec2(${dx}, ${dy}) * px); s += dot(t.rgb, W); n += t.a;\n`;
+        }
+    });
+    return code;
+}
 
 const TintEffect = GObject.registerClass(
 class TintEffect extends Shell.GLSLEffect {
@@ -49,16 +59,29 @@ class TintEffect extends Shell.GLSLEffect {
         this._fgLoc = this.get_uniform_location('fg');
         this._bgLoc = this.get_uniform_location('bg');
         this._invLoc = this.get_uniform_location('invert');
+        this._localLoc = this.get_uniform_location('local');
+        this._pxLoc = this.get_uniform_location('px');
+        this._texSize = [0, 0];
     }
 
     vfunc_build_pipeline() {
-        const decl = 'uniform vec3 fg; uniform vec3 bg; uniform float invert;\n';
+        const decl = 'uniform vec3 fg; uniform vec3 bg; uniform float invert; uniform float local; uniform vec2 px;\n';
         // 顏色是預乘 alpha 的，先還原；半透明的地方（陰影、圓角邊）不反轉，免得陰影變成發光
         const code = `
+            const vec3 W = vec3(0.299, 0.587, 0.114);
             float a = cogl_color_out.a;
             vec3 c = a > 0.0 ? cogl_color_out.rgb / a : vec3(0.0);
-            float l = dot(c, vec3(0.299, 0.587, 0.114));
-            float inv = invert * smoothstep(0.85, 1.0, a);
+            float l = dot(c, W);
+            float inv = invert;
+            if (local > 0.5) {
+                vec2 uv = cogl_tex_coord_in[0].st;
+                vec4 t = texture2D(cogl_sampler0, uv);
+                float s = dot(t.rgb, W), n = t.a;
+                ${ringSamples()}
+                float m = n > 0.0 ? s / n : 0.0;
+                inv = smoothstep(${LOCAL_LO.toFixed(3)}, ${LOCAL_HI.toFixed(3)}, m);
+            }
+            inv *= smoothstep(0.85, 1.0, a);
             l = mix(l, 1.0 - l, inv);
             cogl_color_out = vec4(mix(bg, fg, l) * a, a);
         `;
@@ -68,7 +91,30 @@ class TintEffect extends Shell.GLSLEffect {
     // 每次都重新畫，不用暫存的畫面：有延伸螢幕時，暫存的畫面可能只更新到其中一個螢幕的部分，
     // 拖曳視窗時另一個螢幕就會留下殘影
     vfunc_paint(node, paintContext, flags) {
+        this._updatePixelSize();
         super.vfunc_paint(node, paintContext, flags | Clutter.EffectPaintFlags.ACTOR_DIRTY);
+    }
+
+    // 取樣周圍的點要知道一個像素在貼圖座標裡多大
+    _updatePixelSize() {
+        let w = 0, h = 0;
+        try {
+            const tex = this.get_texture();
+            if (tex) {
+                w = tex.get_width();
+                h = tex.get_height();
+            }
+        } catch (e) {}
+        if (!w || !h) {
+            const actor = this.get_actor();
+            if (!actor)
+                return;
+            [w, h] = actor.get_size();
+        }
+        if (w < 1 || h < 1 || (w === this._texSize[0] && h === this._texSize[1]))
+            return;
+        this._texSize = [w, h];
+        this.set_uniform_float(this._pxLoc, 2, [1 / w, 1 / h]);
     }
 
     setColors({fg, bg}, bright) {
@@ -78,58 +124,13 @@ class TintEffect extends Shell.GLSLEffect {
         this.queue_repaint();
     }
 
-    setInvert(v) {
-        this.set_uniform_float(this._invLoc, 1, [v]);
+    // how：'auto'（大片白色才反轉）、'all'（全部反轉）、'none'（不反轉）
+    setInvert(how) {
+        this.set_uniform_float(this._invLoc, 1, [how === 'all' ? 1 : 0]);
+        this.set_uniform_float(this._localLoc, 1, [how === 'auto' ? 1 : 0]);
         this.queue_repaint();
     }
 });
-
-// 視窗的平均亮度（0～1）：取視窗裡 3×3 個小方塊縮小後平均。讀不到回傳 null
-function windowBrightness(actor, pngPath) {
-    const win = actor.meta_window;
-    if (!win)
-        return null;
-    const r = win.get_frame_rect();
-    if (r.width < 8 || r.height < 8)
-        return null;
-    const [ax, ay] = actor.get_position();
-    const cell = 16, box = 48;
-    const small = new Cairo.ImageSurface(Cairo.Format.RGB24, cell * 3, cell * 3);
-    const cr = new Cairo.Context(small);
-    let any = false;
-    for (let i = 0; i < 3; i++) {
-        for (let j = 0; j < 3; j++) {
-            const bw = Math.min(box, r.width), bh = Math.min(box, r.height);
-            const x = r.x + (r.width - bw) * (i + 0.5) / 3 - ax;
-            const y = r.y + (r.height - bh) * (j + 0.5) / 3 - ay;
-            const img = actor.get_image(new Mtk.Rectangle({
-                x: Math.round(x), y: Math.round(y), width: Math.round(bw), height: Math.round(bh),
-            }));
-            if (!img)
-                continue;
-            cr.save();
-            cr.translate(i * cell, j * cell);
-            cr.scale(cell / img.getWidth(), cell / img.getHeight());
-            cr.setSourceSurface(img, 0, 0);
-            cr.paint();
-            cr.restore();
-            any = true;
-        }
-    }
-    cr.$dispose();
-    if (!any)
-        return null;
-    small.writeToPNG(pngPath);
-    const pb = GdkPixbuf.Pixbuf.new_from_file(pngPath);
-    const px = pb.get_pixels();
-    const n = pb.get_n_channels();
-    let sum = 0, count = 0;
-    for (let k = 0; k + 2 < px.length; k += n) {
-        sum += 0.299 * px[k] + 0.587 * px[k + 1] + 0.114 * px[k + 2];
-        count++;
-    }
-    return count ? sum / count / 255 : null;
-}
 
 // 全螢幕視窗直接輸出（unredirect）的開關；GNOME 46 和 47 以後的寫法不同
 function setUnredirect(on) {
@@ -139,17 +140,20 @@ function setUnredirect(on) {
         on ? Meta.enable_unredirect_for_display(global.display) : Meta.disable_unredirect_for_display(global.display);
 }
 
+// 一般的程式視窗才照設定反轉；桌面圖示那層（DING，標題是「Desktop Icons 1」之類）只上色
+function isAppWindow(actor) {
+    const win = actor.meta_window;
+    return !!win && win.get_window_type() !== Meta.WindowType.DESKTOP &&
+        !(win.get_title() ?? '').startsWith('Desktop Icons ');
+}
+
 // ── 整個螢幕上色 ──
 class ScreenTint {
     constructor() {
-        this._entries = new Map();      // actor → {effect, isWindow, target, value, destroyId}
+        this._entries = new Map();      // actor → {effect, isWindow, destroyId, win, titleId}
         this._signals = [];
         this._colors = null;
         this._invertMode = 0;
-        this._queue = [];
-        this._checkId = 0;
-        this._fadeId = 0;
-        this._pngPath = `${GLib.get_user_runtime_dir()}/eyecare-brightness.png`;
     }
 
     get active() {
@@ -169,9 +173,15 @@ class ScreenTint {
             this._enable();
         for (const [actor, e] of this._entries) {
             e.effect.setColors(colors, bright);
-            if (e.isWindow)
-                this._decide(actor, e, true);
+            e.effect.setInvert(this._invertFor(actor, e));
         }
+    }
+
+    // 視窗照設定反轉；頂端列、Dock、桌布等只上色
+    _invertFor(actor, e) {
+        if (!e.isWindow || !isAppWindow(actor))
+            return 'none';
+        return ['auto', 'all', 'none'][this._invertMode] ?? 'auto';
     }
 
     _windowContainers() {
@@ -189,16 +199,12 @@ class ScreenTint {
                 this._attach(child, false);
         }
         this._watch(Main.uiGroup, child => !containers.includes(child) && this._attach(child, false));
-        // 視窗：每個視窗自己判斷要不要反轉；桌布等其他東西只上色
+        // 視窗：照設定反轉；桌布等其他東西只上色
         for (const c of containers) {
             for (const child of c.get_children())
                 this._attach(child, child instanceof Meta.WindowActor);
             this._watch(c, child => this._attach(child, child instanceof Meta.WindowActor));
         }
-        this._checkId = GLib.timeout_add(GLib.PRIORITY_LOW, CHECK_MS, () => {
-            this._checkSome();
-            return GLib.SOURCE_CONTINUE;
-        });
     }
 
     _watch(container, onAdd) {
@@ -211,21 +217,17 @@ class ScreenTint {
         if (this._entries.has(actor) || !this._colors)
             return;
         const effect = new TintEffect();
+        const e = {effect, isWindow};
         effect.setColors(this._colors, this._bright);
-        effect.setInvert(0);
+        effect.setInvert(this._invertFor(actor, e));
         actor.add_effect_with_name(EFFECT_NAME, effect);
-        const e = {effect, isWindow, target: 0, value: 0};
         e.destroyId = actor.connect('destroy', () => this._entries.delete(actor));
-        this._entries.set(actor, e);
-        if (isWindow) {
-            // 新視窗內容可能還沒畫好：等一下再判斷
-            GLib.timeout_add(GLib.PRIORITY_LOW, 150, () => {
-                const cur = this._entries.get(actor);
-                if (cur)
-                    this._decide(actor, cur, true);
-                return GLib.SOURCE_REMOVE;
-            });
+        // 視窗標題可能晚一點才設定（桌面圖示那層靠標題認）
+        if (isWindow && actor.meta_window) {
+            e.win = actor.meta_window;
+            e.titleId = e.win.connect('notify::title', () => effect.setInvert(this._invertFor(actor, e)));
         }
+        this._entries.set(actor, e);
     }
 
     _detach(actor) {
@@ -234,6 +236,8 @@ class ScreenTint {
             return;
         this._entries.delete(actor);
         actor.disconnect(e.destroyId);
+        if (e.titleId)
+            e.win.disconnect(e.titleId);
         actor.remove_effect(e.effect);
     }
 
@@ -242,87 +246,12 @@ class ScreenTint {
             setUnredirect(true);
             this._unredirectOff = false;
         }
-        if (this._checkId) {
-            GLib.source_remove(this._checkId);
-            this._checkId = 0;
-        }
-        if (this._fadeId) {
-            GLib.source_remove(this._fadeId);
-            this._fadeId = 0;
-        }
         for (const [c, id] of this._signals)
             c.disconnect(id);
         this._signals = [];
         for (const actor of [...this._entries.keys()])
             this._detach(actor);
-        this._queue = [];
         this._colors = null;
-        try {
-            GLib.unlink(this._pngPath);
-        } catch (e) {}
-    }
-
-    // 輪流檢查視窗亮度
-    _checkSome() {
-        if (this._queue.length === 0)
-            this._queue = [...this._entries.keys()].filter(a => this._entries.get(a).isWindow);
-        for (let i = 0; i < CHECKS_PER_TICK && this._queue.length > 0; i++) {
-            const actor = this._queue.shift();
-            const e = this._entries.get(actor);
-            if (e)
-                this._decide(actor, e, false);
-        }
-    }
-
-    _decide(actor, e, immediate) {
-        if (this._invertMode === 1) {
-            e.target = 1;
-        } else if (this._invertMode === 2) {
-            e.target = 0;
-        } else {
-            if (!actor.visible || actor.meta_window?.minimized)
-                return;
-            let b = null;
-            try {
-                b = windowBrightness(actor, this._pngPath);
-            } catch (err) {
-                b = null;
-            }
-            if (b === null)
-                return;
-            if (b > INVERT_ON)
-                e.target = 1;
-            else if (b < INVERT_OFF)
-                e.target = 0;
-        }
-        if (immediate) {
-            e.value = e.target;
-            e.effect.setInvert(e.value);
-        } else if (e.value !== e.target) {
-            this._startFade();
-        }
-    }
-
-    _startFade() {
-        if (this._fadeId)
-            return;
-        const stepMs = 30;
-        this._fadeId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, stepMs, () => {
-            let moving = false;
-            const step = stepMs / FADE_MS;
-            for (const e of this._entries.values()) {
-                if (e.value === e.target)
-                    continue;
-                e.value = e.value < e.target ? Math.min(e.target, e.value + step) : Math.max(e.target, e.value - step);
-                e.effect.setInvert(e.value);
-                moving = true;
-            }
-            if (!moving) {
-                this._fadeId = 0;
-                return GLib.SOURCE_REMOVE;
-            }
-            return GLib.SOURCE_CONTINUE;
-        });
     }
 
     destroy() {
