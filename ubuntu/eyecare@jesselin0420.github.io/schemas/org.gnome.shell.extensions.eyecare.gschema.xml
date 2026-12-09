@@ -2,14 +2,14 @@
 <schemalist>
   <schema id="org.gnome.shell.extensions.eyecare" path="/org/gnome/shell/extensions/eyecare/">
     <key name="mode" type="u">
-      <range min="0" max="2"/>
+      <range min="0" max="99"/>
       <default>0</default>
-      <summary>護眼顏色（0=關閉 1=綠色 2=琥珀色）</summary>
+      <summary>護眼顏色（0=關閉 1=綠色 2=琥珀色 3 以後=自訂顏色）</summary>
     </key>
     <key name="last-mode" type="u">
-      <range min="1" max="2"/>
+      <range min="1" max="99"/>
       <default>1</default>
-      <summary>Ctrl+Alt+E 打開時用的顏色（1=綠色 2=琥珀色）</summary>
+      <summary>Ctrl+Alt+E 打開時用的顏色（1=綠色 2=琥珀色 3 以後=自訂顏色）</summary>
     </key>
     <key name="brightness" type="d">
       <range min="0.3" max="1.0"/>
@@ -19,7 +19,11 @@
     <key name="invert-mode" type="u">
       <range min="0" max="2"/>
       <default>0</default>
-      <summary>文字反轉（0=自動：每個視窗看亮度 1=全部反轉 2=都不反轉）</summary>
+      <summary>文字反轉（0=自動：大片白色的區塊才反轉 1=全部反轉 2=都不反轉）</summary>
+    </key>
+    <key name="custom-colors" type="as">
+      <default>[]</default>
+      <summary>自訂顏色，每個是「名稱|字色|底色」，例如 "藍色|#66AAFF|#060A12"</summary>
     </key>
   </schema>
 </schemalist>

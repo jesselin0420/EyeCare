@@ -1,7 +1,7 @@
 {
   "uuid": "eyecare@jesselin0420.github.io",
   "name": "EyeCare 護眼",
-  "description": "整個螢幕變成深色底、柔和的綠色或琥珀色字，像早期的單色螢幕。白底的視窗自動反轉，照片和影片變成同色系的深淺。",
+  "description": "整個螢幕變成深色底、柔和的綠色、琥珀色或自訂顏色的字，像早期的單色螢幕。大片白色的區塊自動反轉，照片和影片變成同色系的深淺。",
   "shell-version": ["45", "46", "47", "48"],
   "settings-schema": "org.gnome.shell.extensions.eyecare",
   "version": 1

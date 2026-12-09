@@ -34,7 +34,7 @@ echo "2/3 檢查程式語法…"
 if command -v gjs >/dev/null; then
     tmp="$(mktemp -d)"
     trap 'rm -rf -- "${tmp:?}"' EXIT
-    for f in extension.js; do
+    for f in extension.js prefs.js; do
         # 拿掉 import/export 只檢查語法（GNOME 的模組在桌面外面載入不了）
         sed -E 's/^import .*$//; s/^export default //' "$SRC/$f" > "$tmp/$f.mjs"
         result="$(gjs -m "$tmp/$f.mjs" 2>&1 || true)"

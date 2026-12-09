@@ -23,11 +23,32 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {Slider} from 'resource:///org/gnome/shell/ui/slider.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
-const MODES = [
+// 內建顏色（固定不動）；自訂顏色接在後面，存在設定 custom-colors 裡，每個是「名稱|#字色|#底色」
+const BUILTIN_MODES = [
     ['關閉', null],
     ['綠色', {fg: [0x33, 0xDD, 0x66], bg: [0x0A, 0x10, 0x0A]}],
     ['琥珀色', {fg: [0xFF, 0xB0, 0x00], bg: [0x12, 0x0C, 0x04]}],
 ];
+
+function parseHex(hex) {
+    const m = /^#?([0-9a-f]{6})$/i.exec((hex ?? '').trim());
+    if (!m)
+        return null;
+    const v = parseInt(m[1], 16);
+    return [(v >> 16) & 255, (v >> 8) & 255, v & 255];
+}
+
+// 所有顏色：[名稱, {fg, bg} 或 null]
+function getModes(settings) {
+    const modes = [...BUILTIN_MODES];
+    for (const entry of settings.get_strv('custom-colors')) {
+        const [name, fgHex, bgHex] = entry.split('|');
+        const fg = parseHex(fgHex), bg = parseHex(bgHex);
+        if (fg && bg && Math.max(...fg) > 0)
+            modes.push([name || '自訂', {fg, bg}]);
+    }
+    return modes;
+}
 // 文字反轉：0＝自動（大片白色的區塊才反轉）、1＝全部反轉、2＝都不反轉
 const INVERT_MODES = ['自動（建議）', '全部反轉', '都不反轉'];
 const MIN_BRIGHT = 0.3;         // 亮度可以調的範圍（最亮的地方到幾 %），預設 78%
@@ -262,19 +283,21 @@ class ScreenTint {
 // ── 頂端列的圖示和選單 ──
 const EyeCareIndicator = GObject.registerClass(
 class EyeCareIndicator extends PanelMenu.Button {
-    _init(settings) {
+    _init(settings, openPrefs) {
         super._init(0.0, 'EyeCare');
         this._settings = settings;
         this._icon = new St.Icon({icon_name: 'view-reveal-symbolic', style_class: 'system-status-icon'});
         this.add_child(this._icon);
         this.menu.box.style = 'font-size: 1.25em;';
 
-        this._modeItems = MODES.map(([name], i) => {
-            const item = new PopupMenu.PopupMenuItem(name);
-            item.connect('activate', () => settings.set_uint('mode', i));
-            this.menu.addMenuItem(item);
-            return item;
-        });
+        // 顏色清單（自訂顏色改了會重新產生）
+        this._modeSection = new PopupMenu.PopupMenuSection();
+        this.menu.addMenuItem(this._modeSection);
+        this._modeItems = [];
+        this._modeKey = '';
+        const prefsItem = new PopupMenu.PopupMenuItem('自訂顏色…');
+        prefsItem.connect('activate', () => openPrefs());
+        this.menu.addMenuItem(prefsItem);
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         this._invSub = new PopupMenu.PopupSubMenuMenuItem('文字反轉');
         this._invItems = INVERT_MODES.map((name, i) => {
@@ -307,7 +330,32 @@ class EyeCareIndicator extends PanelMenu.Button {
         this._refresh();
     }
 
+    _rebuildModes(modes) {
+        const key = JSON.stringify(modes);
+        if (key === this._modeKey)
+            return;
+        this._modeKey = key;
+        this._modeSection.removeAll();
+        this._modeItems = modes.map(([name, colors], i) => {
+            const item = new PopupMenu.PopupMenuItem(name);
+            if (colors) {
+                // 名稱前面放一個小色塊：底色上畫字色
+                const swatch = new St.Label({
+                    text: '字',
+                    style: `background-color: rgb(${colors.bg.join(',')}); color: rgb(${colors.fg.join(',')});` +
+                        'padding: 0 0.4em; border-radius: 0.3em; font-weight: bold;',
+                });
+                item.insert_child_at_index(swatch, 1);
+            }
+            item.connect('activate', () => this._settings.set_uint('mode', i));
+            this._modeSection.addMenuItem(item);
+            return item;
+        });
+    }
+
     _refresh() {
+        const modes = getModes(this._settings);
+        this._rebuildModes(modes);
         const mode = this._settings.get_uint('mode');
         const bright = this._settings.get_double('brightness');
         this._brightLabel.label.text = `亮度：${Math.round(bright * 100)}%`;
@@ -322,7 +370,7 @@ class EyeCareIndicator extends PanelMenu.Button {
         this._invItems.forEach((it, i) => it.setOrnament(i === inv ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NO_DOT));
         this._invSub.label.text = `文字反轉：${INVERT_MODES[inv] ?? ''}`;
         // 圖示：開著的時候用那個顏色
-        const colors = MODES[mode]?.[1];
+        const colors = modes[mode]?.[1];
         this._icon.style = colors ? `color: rgb(${colors.fg.join(',')});` : '';
     }
 
@@ -336,11 +384,11 @@ export default class EyeCareExtension extends Extension {
     enable() {
         this._settings = this.getSettings();
         this._tint = new ScreenTint();
-        this._indicator = new EyeCareIndicator(this._settings);
+        this._indicator = new EyeCareIndicator(this._settings, () => this.openPreferences());
         Main.panel.addToStatusArea(this.uuid, this._indicator);
         this._apply();
         this._changedId = this._settings.connect('changed', (_s, key) => {
-            if (key === 'mode' || key === 'invert-mode' || key === 'brightness')
+            if (key === 'mode' || key === 'invert-mode' || key === 'brightness' || key === 'custom-colors')
                 this._apply();
         });
 
@@ -361,7 +409,13 @@ export default class EyeCareExtension extends Extension {
         if (mode !== 0 && this._settings.get_uint('last-mode') !== mode)
             this._settings.set_uint('last-mode', mode);     // 記住，Ctrl+Alt+E 打開時用這個顏色
         const bright = Math.min(MAX_BRIGHT, Math.max(MIN_BRIGHT, this._settings.get_double('brightness')));
-        this._tint.set(MODES[mode]?.[1] ?? null, this._settings.get_uint('invert-mode'), bright);
+        const modes = getModes(this._settings);
+        if (mode >= modes.length) {
+            // 正在用的自訂顏色被刪掉了 → 改用綠色
+            this._settings.set_uint('mode', 1);
+            return;
+        }
+        this._tint.set(modes[mode][1], this._settings.get_uint('invert-mode'), bright);
     }
 
     _toggle() {
