@@ -10,6 +10,7 @@
 // 上色是在顯示卡上做的（每個視窗多畫一次），一般使用感覺不到變慢。
 
 import Cairo from 'cairo';
+import Clutter from 'gi://Clutter';
 import GdkPixbuf from 'gi://GdkPixbuf';
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
@@ -62,6 +63,12 @@ class TintEffect extends Shell.GLSLEffect {
             cogl_color_out = vec4(mix(bg, fg, l) * a, a);
         `;
         this.add_glsl_snippet(Shell.SnippetHook.FRAGMENT, decl, code, false);
+    }
+
+    // 每次都重新畫，不用暫存的畫面：有延伸螢幕時，暫存的畫面可能只更新到其中一個螢幕的部分，
+    // 拖曳視窗時另一個螢幕就會留下殘影
+    vfunc_paint(node, paintContext, flags) {
+        super.vfunc_paint(node, paintContext, flags | Clutter.EffectPaintFlags.ACTOR_DIRTY);
     }
 
     setColors({fg, bg}, bright) {
@@ -124,6 +131,14 @@ function windowBrightness(actor, pngPath) {
     return count ? sum / count / 255 : null;
 }
 
+// 全螢幕視窗直接輸出（unredirect）的開關；GNOME 46 和 47 以後的寫法不同
+function setUnredirect(on) {
+    if (global.compositor?.disable_unredirect)
+        on ? global.compositor.enable_unredirect() : global.compositor.disable_unredirect();
+    else
+        on ? Meta.enable_unredirect_for_display(global.display) : Meta.disable_unredirect_for_display(global.display);
+}
+
 // ── 整個螢幕上色 ──
 class ScreenTint {
     constructor() {
@@ -164,6 +179,9 @@ class ScreenTint {
     }
 
     _enable() {
+        // 全螢幕的視窗 GNOME 會直接送到螢幕、跳過特效 → 開著的時候關掉這個機制，不然全螢幕就沒上色
+        setUnredirect(false);
+        this._unredirectOff = true;
         const containers = this._windowContainers();
         // 頂端列、Dock、通知等：只上色不反轉
         for (const child of Main.uiGroup.get_children()) {
@@ -220,6 +238,10 @@ class ScreenTint {
     }
 
     _disable() {
+        if (this._unredirectOff) {
+            setUnredirect(true);
+            this._unredirectOff = false;
+        }
         if (this._checkId) {
             GLib.source_remove(this._checkId);
             this._checkId = 0;
