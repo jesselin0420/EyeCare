@@ -4,7 +4,9 @@
 //   - 用 Windows 內建「色彩濾鏡」同一套機制（Magnification API 的全螢幕色彩效果），幾乎不耗效能
 //   - 文字反轉「自動」：看目前使用中的視窗，偏亮（白底文件、網頁）→ 反轉成深底亮字；
 //     偏暗或中間（深色程式、影片、照片）→ 不反轉，亮度直接對應到顏色深淺
-//   - 亮度可調（預設最亮只到 78%）；判斷有遲滯、切換時慢慢換過去，不會一直閃
+//     （Windows 的全螢幕色彩效果只能整個畫面一起換，沒辦法只反轉部分區塊）
+//   - 亮度可調（預設最亮只到 78%）；判斷有遲滯、要連續兩次一樣才切換、慢慢換過去，不會一直閃
+//   - 顏色：內建綠色、琥珀色，另外可以用調色盤新增自訂顏色
 //   - Ctrl+Alt+E：快速開關
 //
 // 編譯：build.bat（用 Windows 內建的 .NET Framework 4 編譯器，C# 5）
@@ -54,9 +56,10 @@ namespace EyeCare
         const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
         const string RunValueName = "EyeCare";
 
-        public static readonly string[] ModeNames = { "關閉", "綠色", "琥珀色" };
-        public static readonly Color[] Fg = { Color.Empty, Color.FromArgb(0x33, 0xDD, 0x66), Color.FromArgb(0xFF, 0xB0, 0x00) };
-        public static readonly Color[] Bg = { Color.Empty, Color.FromArgb(0x0A, 0x10, 0x0A), Color.FromArgb(0x12, 0x0C, 0x04) };
+        // 顏色清單：0＝關閉、1＝綠色、2＝琥珀色（內建，固定不動），3 以後＝自訂顏色
+        public const int FirstCustom = 3;
+        public static readonly List<ColorMode> Modes = new List<ColorMode>();
+        public static readonly List<ColorMode> Custom = new List<ColorMode>();
         public static readonly string[] InvertNames = { "自動（建議）", "全部反轉", "都不反轉" };
 
         public static float Brightness = 0.78f;  // 最亮的地方到幾成（預設 78%）
@@ -64,7 +67,7 @@ namespace EyeCare
         public const float InvertOn = 0.58f;      // 平均亮度高於這個 → 反轉
         public const float InvertOff = 0.42f;     // 低於這個才換回不反轉（中間不動＝遲滯）
 
-        public static int Mode = 0;               // 0 關閉、1 綠色、2 琥珀色
+        public static int Mode = 0;               // 0 關閉、1 綠色、2 琥珀色、3 以後自訂
         public static int LastMode = 1;           // Ctrl+Alt+E 打開時用的顏色
         public static int InvertMode = 0;         // 0 自動、1 全部反轉、2 都不反轉
 
@@ -74,7 +77,14 @@ namespace EyeCare
             {
                 using (var k = Registry.CurrentUser.OpenSubKey(KeyPath))
                 {
-                    if (k == null) return;
+                    if (k == null) { RebuildModes(); return; }
+                    var custom = k.GetValue("CustomColors") as string[];
+                    if (custom != null)
+                        foreach (string entry in custom)
+                        {
+                            ColorMode c = ColorMode.Parse(entry);
+                            if (c != null) Custom.Add(c);
+                        }
                     Mode = Convert.ToInt32(k.GetValue("Mode", 0));
                     LastMode = Convert.ToInt32(k.GetValue("LastMode", 1));
                     InvertMode = Convert.ToInt32(k.GetValue("InvertMode", 0));
@@ -85,8 +95,9 @@ namespace EyeCare
                 }
             }
             catch { }
-            if (Mode < 0 || Mode > 2) Mode = 0;
-            if (LastMode < 1 || LastMode > 2) LastMode = 1;
+            RebuildModes();
+            if (Mode < 0 || Mode >= Modes.Count) Mode = 0;
+            if (LastMode < 1 || LastMode >= Modes.Count) LastMode = 1;
             if (InvertMode < 0 || InvertMode > 2) InvertMode = 0;
             Brightness = Math.Max(0.3f, Math.Min(1f, Brightness));
         }
@@ -101,9 +112,28 @@ namespace EyeCare
                     k.SetValue("LastMode", LastMode, RegistryValueKind.DWord);
                     k.SetValue("InvertMode", InvertMode, RegistryValueKind.DWord);
                     k.SetValue("Brightness", Brightness.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                    var custom = new string[Custom.Count];
+                    for (int i = 0; i < Custom.Count; i++) custom[i] = Custom[i].ToEntry();
+                    k.SetValue("CustomColors", custom, RegistryValueKind.MultiString);
                 }
             }
             catch { }
+        }
+
+        public static void RebuildModes()
+        {
+            Modes.Clear();
+            Modes.Add(null);
+            Modes.Add(new ColorMode("綠色", Color.FromArgb(0x33, 0xDD, 0x66), Color.FromArgb(0x0A, 0x10, 0x0A)));
+            Modes.Add(new ColorMode("琥珀色", Color.FromArgb(0xFF, 0xB0, 0x00), Color.FromArgb(0x12, 0x0C, 0x04)));
+            Modes.AddRange(Custom);
+            if (Mode >= Modes.Count) Mode = 1;
+            if (LastMode >= Modes.Count) LastMode = 1;
+        }
+
+        public static string ModeName(int mode)
+        {
+            return mode == 0 || mode >= Modes.Count ? "關閉" : Modes[mode].Name;
         }
 
         public static bool AutoStart
@@ -132,6 +162,76 @@ namespace EyeCare
         }
     }
 
+    // 一個顏色：名稱、字色、底色。存成「名稱|#RRGGBB|#RRGGBB」
+    class ColorMode
+    {
+        public string Name;
+        public Color Fg, Bg;
+
+        public ColorMode(string name, Color fg, Color bg)
+        {
+            Name = name;
+            Fg = fg;
+            Bg = bg;
+        }
+
+        public static ColorMode Parse(string entry)
+        {
+            if (entry == null) return null;
+            string[] p = entry.Split('|');
+            if (p.Length < 3) return null;
+            Color fg, bg;
+            if (!TryHex(p[1], out fg) || !TryHex(p[2], out bg)) return null;
+            if (Math.Max(fg.R, Math.Max(fg.G, fg.B)) == 0) return null;
+            return new ColorMode(p[0].Trim().Length > 0 ? p[0].Trim() : "自訂", fg, bg);
+        }
+
+        public string ToEntry()
+        {
+            return Name.Replace("|", " ") + "|" + Hex(Fg) + "|" + Hex(Bg);
+        }
+
+        public static string Hex(Color c)
+        {
+            return "#" + c.R.ToString("X2") + c.G.ToString("X2") + c.B.ToString("X2");
+        }
+
+        static bool TryHex(string s, out Color c)
+        {
+            c = Color.Empty;
+            s = (s ?? "").Trim().TrimStart('#');
+            int v;
+            if (s.Length != 6 || !int.TryParse(s, System.Globalization.NumberStyles.HexNumber, null, out v)) return false;
+            c = Color.FromArgb((v >> 16) & 255, (v >> 8) & 255, v & 255);
+            return true;
+        }
+
+        // 選了字色以後，自動配一個很深的同色系底色
+        public static Color DarkVersion(Color fg)
+        {
+            const float k = 0.07f;
+            return Color.FromArgb((int)Math.Round(fg.R * k), (int)Math.Round(fg.G * k), (int)Math.Round(fg.B * k));
+        }
+
+        // 選單和清單用的小色塊：底色上寫一個字色的「字」
+        public Bitmap Swatch(int w, int h)
+        {
+            var bmp = new Bitmap(w, h);
+            using (var g = Graphics.FromImage(bmp))
+            using (var bgBrush = new SolidBrush(Bg))
+            using (var fgBrush = new SolidBrush(Fg))
+            using (var font = new Font("Microsoft JhengHei UI", h * 0.5f, FontStyle.Bold, GraphicsUnit.Pixel))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                g.FillRectangle(bgBrush, 0, 0, w, h);
+                var fmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                g.DrawString("字", font, fgBrush, new RectangleF(0, 0, w, h), fmt);
+            }
+            return bmp;
+        }
+    }
+
     // ───────────────────────── 主程式（右下角圖示） ─────────────────────────
     class EyeCareApp : ApplicationContext
     {
@@ -146,6 +246,15 @@ namespace EyeCare
         readonly Queue<DateTime> flips = new Queue<DateTime>();
         DateTime lockedUntil = DateTime.MinValue;
         Icon currentIcon;
+        // 自動判斷：新的結果要連續兩次一樣才切換
+        float pendingTarget = -1f;
+        int pendingCount;
+        // 上一個量過的「真正在用的」視窗（打開選單時用它，不量選單本身）
+        IntPtr lastWindow = IntPtr.Zero;
+        readonly List<ToolStripItem> modeItems = new List<ToolStripItem>();
+        ContextMenuStrip menu;
+        Font bigFont;
+        ColorsForm colorsForm;
 
         public EyeCareApp()
         {
@@ -170,18 +279,15 @@ namespace EyeCare
 
         void BuildTray()
         {
-            var menu = new ContextMenuStrip();
-            var bigFont = new Font("Microsoft JhengHei UI", 14f);
+            menu = new ContextMenuStrip();
+            bigFont = new Font("Microsoft JhengHei UI", 14f);
             menu.Font = bigFont;
+            menu.ImageScalingSize = new Size(32, 24);
 
-            for (int i = 0; i < Settings.ModeNames.Length; i++)
-            {
-                int idx = i;
-                var item = new ToolStripMenuItem(Settings.ModeNames[i]);
-                item.Tag = idx;
-                item.Click += delegate { SetMode(idx); };
-                menu.Items.Add(item);
-            }
+            // 顏色清單放最上面，每次打開選單時重新產生（自訂顏色可能改過）
+            var colorsItem = new ToolStripMenuItem("自訂顏色…");
+            colorsItem.Click += delegate { ShowColorsForm(); };
+            menu.Items.Add(colorsItem);
             menu.Items.Add(new ToolStripSeparator());
 
             var invMenu = new ToolStripMenuItem("文字反轉");
@@ -197,6 +303,7 @@ namespace EyeCare
                     Settings.Save();
                     lockedUntil = DateTime.MinValue;
                     flips.Clear();
+                    pendingCount = 0;
                     Apply();
                 };
                 invMenu.DropDownItems.Add(item);
@@ -242,19 +349,52 @@ namespace EyeCare
 
             menu.Opening += delegate
             {
-                foreach (ToolStripItem it in menu.Items)
-                {
-                    var mi = it as ToolStripMenuItem;
-                    if (mi != null && mi.Tag is int && mi.OwnerItem == null)
-                        mi.Checked = (int)mi.Tag == Settings.Mode;
-                }
+                RebuildModeItems();
                 autoItem.Checked = Settings.AutoStart;
             };
+            RebuildModeItems();
 
             tray.ContextMenuStrip = menu;
             tray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) Toggle(); };
             tray.Visible = true;
             UpdateTray();
+        }
+
+        void RebuildModeItems()
+        {
+            foreach (ToolStripItem it in modeItems)
+            {
+                menu.Items.Remove(it);
+                if (it.Image != null) it.Image.Dispose();
+                it.Dispose();
+            }
+            modeItems.Clear();
+            for (int i = 0; i < Settings.Modes.Count; i++)
+            {
+                int idx = i;
+                var item = new ToolStripMenuItem(Settings.ModeName(i));
+                if (Settings.Modes[i] != null) item.Image = Settings.Modes[i].Swatch(32, 24);
+                item.Checked = i == Settings.Mode;
+                item.Click += delegate { SetMode(idx); };
+                menu.Items.Insert(i, item);
+                modeItems.Add(item);
+            }
+        }
+
+        void ShowColorsForm()
+        {
+            if (colorsForm == null || colorsForm.IsDisposed)
+                colorsForm = new ColorsForm(this);
+            colorsForm.Show();
+            colorsForm.Activate();
+        }
+
+        // 自訂顏色改了（ColorsForm 呼叫）
+        public void ColorsChanged(int selectMode)
+        {
+            Settings.RebuildModes();
+            if (selectMode > 0 && selectMode < Settings.Modes.Count) SetMode(selectMode);
+            else { Settings.Save(); Apply(); }
         }
 
         void SetMode(int mode)
@@ -274,6 +414,7 @@ namespace EyeCare
         {
             bool modeChanged = appliedMode != Settings.Mode;
             appliedMode = Settings.Mode;
+            pendingCount = 0;
             if (Settings.InvertMode == 1) invertTarget = 1f;
             else if (Settings.InvertMode == 2) invertTarget = 0f;
             else CheckBrightness(true);
@@ -286,9 +427,10 @@ namespace EyeCare
         void UpdateTray()
         {
             int m = Settings.Mode;
-            tray.Text = "EyeCare 護眼：" + Settings.ModeNames[m] + "（Ctrl+Alt+E 開關）";
+            string text = "EyeCare 護眼：" + Settings.ModeName(m) + "（Ctrl+Alt+E 開關）";
+            tray.Text = text.Length > 63 ? text.Substring(0, 63) : text;
             var old = currentIcon;
-            currentIcon = MakeIcon(m == 0 ? Color.Gray : Settings.Fg[m]);
+            currentIcon = MakeIcon(m == 0 || m >= Settings.Modes.Count ? Color.Gray : Settings.Modes[m].Fg);
             tray.Icon = currentIcon;
             if (old != null) old.Dispose();
         }
@@ -325,10 +467,21 @@ namespace EyeCare
             if (!immediate && DateTime.Now < lockedUntil) return;
             float? b = ForegroundBrightness();
             if (b == null) return;
-            float before = invertTarget;
-            if (b > Settings.InvertOn) invertTarget = 1f;
-            else if (b < Settings.InvertOff) invertTarget = 0f;
-            if (immediate || invertTarget == before) return;
+            if (immediate)
+            {
+                // 剛打開或剛切回「自動」：不用遲滯，直接看偏亮還是偏暗
+                invertTarget = b > 0.5f ? 1f : 0f;
+                return;
+            }
+            float want = invertTarget;
+            if (b > Settings.InvertOn) want = 1f;
+            else if (b < Settings.InvertOff) want = 0f;
+            if (want == invertTarget) { pendingCount = 0; return; }
+            // 要連續兩次都是新的結果才切換（避免捲動、跳出小視窗時閃一下）
+            if (want != pendingTarget) { pendingTarget = want; pendingCount = 0; }
+            if (++pendingCount < 2) return;
+            pendingCount = 0;
+            invertTarget = want;
 
             // 20 秒內來回切換 4 次以上 → 先停在目前狀態 1 分鐘
             var now = DateTime.Now;
@@ -342,17 +495,42 @@ namespace EyeCare
             fadeTimer.Start();
         }
 
-        static float? ForegroundBrightness()
+        // 不拿來判斷的視窗：桌面、工作列、開始功能表、右鍵選單、提示框、切換視窗畫面等
+        static readonly HashSet<string> SkipClasses = new HashSet<string> {
+            "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Windows.UI.Core.CoreWindow",
+            "#32768", "tooltips_class32", "NotifyIconOverflowWindow", "TopLevelWindowForOverflowXamlIsland",
+            "Xaml_WindowedPopupClass", "ForegroundStaging", "MultitaskingViewFrame", "TaskSwitcherWnd",
+            "XamlExplorerHostIslandWindow", "SysShadow", "DropDown",
+        };
+
+        // 目前使用中的視窗；如果是選單、EyeCare 自己的視窗等，就用上一個量過的視窗
+        IntPtr ActiveWindow()
         {
             IntPtr hwnd = Native.GetForegroundWindow();
+            bool usable = hwnd != IntPtr.Zero;
+            if (usable)
+            {
+                uint pid;
+                Native.GetWindowThreadProcessId(hwnd, out pid);
+                var cls = new StringBuilder(64);
+                Native.GetClassName(hwnd, cls, cls.Capacity);
+                if (pid == (uint)System.Diagnostics.Process.GetCurrentProcess().Id || SkipClasses.Contains(cls.ToString()))
+                    usable = false;
+            }
+            if (usable)
+            {
+                lastWindow = hwnd;
+                return hwnd;
+            }
+            if (lastWindow != IntPtr.Zero && Native.IsWindow(lastWindow) && Native.IsWindowVisible(lastWindow))
+                return lastWindow;
+            return IntPtr.Zero;
+        }
+
+        float? ForegroundBrightness()
+        {
+            IntPtr hwnd = ActiveWindow();
             if (hwnd == IntPtr.Zero || Native.IsIconic(hwnd)) return null;
-            var cls = new StringBuilder(64);
-            Native.GetClassName(hwnd, cls, cls.Capacity);
-            string name = cls.ToString();
-            // 桌面、工作列、開始功能表等：維持目前狀態
-            if (name == "Progman" || name == "WorkerW" || name == "Shell_TrayWnd" ||
-                name == "Shell_SecondaryTrayWnd" || name == "Windows.UI.Core.CoreWindow")
-                return null;
             Native.RECT r;
             if (!Native.GetWindowRect(hwnd, out r)) return null;
             Rectangle rect = Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom);
@@ -406,7 +584,7 @@ namespace EyeCare
 
         void FadeStep()
         {
-            float step = fadeTimer.Interval / 250f;
+            float step = fadeTimer.Interval / 600f;   // 0.6 秒慢慢換過去
             if (invert < invertTarget) invert = Math.Min(invertTarget, invert + step);
             else if (invert > invertTarget) invert = Math.Max(invertTarget, invert - step);
             SetMatrix();
@@ -425,7 +603,8 @@ namespace EyeCare
             }
             else
             {
-                Color fgC = Settings.Fg[mode], bgC = Settings.Bg[mode];
+                if (mode >= Settings.Modes.Count) mode = 1;
+                Color fgC = Settings.Modes[mode].Fg, bgC = Settings.Modes[mode].Bg;
                 float k = Settings.Brightness / (Math.Max(fgC.R, Math.Max(fgC.G, fgC.B)) / 255f);
                 float[] fg = { fgC.R / 255f * k, fgC.G / 255f * k, fgC.B / 255f * k };
                 float[] bg = { bgC.R / 255f, bgC.G / 255f, bgC.B / 255f };
@@ -448,6 +627,7 @@ namespace EyeCare
             checkTimer.Stop();
             fadeTimer.Stop();
             hotkey.Dispose();
+            if (colorsForm != null && !colorsForm.IsDisposed) colorsForm.Dispose();
             if (magOk)
             {
                 var id = new float[25];
@@ -459,6 +639,199 @@ namespace EyeCare
             tray.Visible = false;
             tray.Dispose();
             base.ExitThreadCore();
+        }
+    }
+
+    // ───────────────────────── 自訂顏色視窗 ─────────────────────────
+    class ColorsForm : Form
+    {
+        readonly EyeCareApp app;
+        readonly ListBox list = new ListBox();
+        readonly TextBox nameBox = new TextBox();
+        readonly Button fgButton = new Button(), bgButton = new Button(), deleteButton = new Button();
+        bool loading;
+
+        public ColorsForm(EyeCareApp app)
+        {
+            this.app = app;
+            Text = "EyeCare 護眼：自訂顏色";
+            Font = new Font("Microsoft JhengHei UI", 12f);
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            StartPosition = FormStartPosition.CenterScreen;
+            ShowInTaskbar = true;
+            AutoScaleMode = AutoScaleMode.Dpi;
+            ClientSize = new Size(560, 400);
+
+            var note = new Label
+            {
+                Text = "內建的「綠色」「琥珀色」固定不動。這裡可以新增自己的顏色：\n" +
+                       "選字色時會自動配一個同色系的深底色，之後也可以自己改。",
+                Location = new Point(16, 12),
+                Size = new Size(530, 52),
+            };
+            Controls.Add(note);
+
+            list.Location = new Point(16, 72);
+            list.Size = new Size(260, 300);
+            list.DrawMode = DrawMode.OwnerDrawFixed;
+            list.ItemHeight = 36;
+            list.DrawItem += DrawListItem;
+            list.SelectedIndexChanged += delegate { ShowSelected(); };
+            Controls.Add(list);
+
+            int x = 292, y = 72;
+            var add = MakeButton("＋ 新增顏色…", x, y);
+            add.Click += delegate { AddColor(); };
+            y += 56;
+            Controls.Add(new Label { Text = "名稱", Location = new Point(x, y + 4), AutoSize = true });
+            nameBox.Location = new Point(x + 60, y);
+            nameBox.Width = 190;
+            nameBox.TextChanged += delegate { if (!loading) Change(c => c.Name = nameBox.Text.Trim().Length > 0 ? nameBox.Text.Trim() : "自訂"); };
+            Controls.Add(nameBox);
+            y += 48;
+            fgButton.Location = new Point(x, y);
+            fgButton.Size = new Size(250, 40);
+            fgButton.Click += delegate { PickFg(); };
+            Controls.Add(fgButton);
+            y += 48;
+            bgButton.Location = new Point(x, y);
+            bgButton.Size = new Size(250, 40);
+            bgButton.Click += delegate { PickBg(); };
+            Controls.Add(bgButton);
+            y += 64;
+            deleteButton.Text = "刪除這個顏色";
+            deleteButton.Location = new Point(x, y);
+            deleteButton.Size = new Size(250, 40);
+            deleteButton.Click += delegate { DeleteColor(); };
+            Controls.Add(deleteButton);
+            var close = MakeButton("關閉", x, 332);
+            close.Click += delegate { Close(); };
+
+            Reload(0);
+        }
+
+        Button MakeButton(string text, int x, int y)
+        {
+            var b = new Button { Text = text, Location = new Point(x, y), Size = new Size(250, 40) };
+            Controls.Add(b);
+            return b;
+        }
+
+        void DrawListItem(object sender, DrawItemEventArgs e)
+        {
+            e.DrawBackground();
+            if (e.Index < 0 || e.Index >= Settings.Custom.Count) return;
+            ColorMode c = Settings.Custom[e.Index];
+            using (var sw = c.Swatch(44, 28))
+                e.Graphics.DrawImage(sw, e.Bounds.Left + 4, e.Bounds.Top + 4);
+            TextRenderer.DrawText(e.Graphics, c.Name, Font, new Point(e.Bounds.Left + 56, e.Bounds.Top + 6), e.ForeColor);
+            e.DrawFocusRectangle();
+        }
+
+        void Reload(int select)
+        {
+            loading = true;
+            list.Items.Clear();
+            foreach (ColorMode c in Settings.Custom) list.Items.Add(c.Name);
+            if (select >= 0 && select < list.Items.Count) list.SelectedIndex = select;
+            loading = false;
+            ShowSelected();
+        }
+
+        ColorMode Selected
+        {
+            get { return list.SelectedIndex >= 0 && list.SelectedIndex < Settings.Custom.Count ? Settings.Custom[list.SelectedIndex] : null; }
+        }
+
+        void ShowSelected()
+        {
+            ColorMode c = Selected;
+            bool has = c != null;
+            nameBox.Enabled = fgButton.Enabled = bgButton.Enabled = deleteButton.Enabled = has;
+            loading = true;
+            nameBox.Text = has ? c.Name : "";
+            loading = false;
+            ShowButtons();
+        }
+
+        void ShowButtons()
+        {
+            ColorMode c = Selected;
+            bool has = c != null;
+            fgButton.Text = has ? "字色 " + ColorMode.Hex(c.Fg) + "…" : "字色…";
+            bgButton.Text = has ? "底色 " + ColorMode.Hex(c.Bg) + "…" : "底色…";
+            fgButton.BackColor = has ? c.Fg : SystemColors.Control;
+            fgButton.ForeColor = has ? c.Bg : SystemColors.ControlText;
+            bgButton.BackColor = has ? c.Bg : SystemColors.Control;
+            bgButton.ForeColor = has ? c.Fg : SystemColors.ControlText;
+        }
+
+        bool Pick(Color start, out Color result)
+        {
+            using (var dlg = new ColorDialog { Color = start, FullOpen = true, AnyColor = true })
+            {
+                bool ok = dlg.ShowDialog(this) == DialogResult.OK;
+                result = dlg.Color;
+                return ok;
+            }
+        }
+
+        void AddColor()
+        {
+            Color fg;
+            if (!Pick(Color.FromArgb(0x66, 0xAA, 0xFF), out fg)) return;
+            if (Math.Max(fg.R, Math.Max(fg.G, fg.B)) == 0) fg = Color.FromArgb(0x40, 0x40, 0x40);
+            Settings.Custom.Add(new ColorMode("自訂 " + (Settings.Custom.Count + 1), fg, ColorMode.DarkVersion(fg)));
+            int idx = Settings.Custom.Count - 1;
+            Reload(idx);
+            app.ColorsChanged(Settings.FirstCustom + idx);   // 新的顏色馬上用上，方便看效果
+        }
+
+        void PickFg()
+        {
+            ColorMode c = Selected;
+            Color fg;
+            if (c == null || !Pick(c.Fg, out fg)) return;
+            if (Math.Max(fg.R, Math.Max(fg.G, fg.B)) == 0) fg = Color.FromArgb(0x40, 0x40, 0x40);
+            // 底色還是上一個字色自動配的 → 跟著換
+            bool autoBg = c.Bg.ToArgb() == ColorMode.DarkVersion(c.Fg).ToArgb();
+            Change(x => { x.Fg = fg; if (autoBg) x.Bg = ColorMode.DarkVersion(fg); });
+        }
+
+        void PickBg()
+        {
+            ColorMode c = Selected;
+            Color bg;
+            if (c == null || !Pick(c.Bg, out bg)) return;
+            Change(x => x.Bg = bg);
+        }
+
+        void Change(Action<ColorMode> edit)
+        {
+            ColorMode c = Selected;
+            if (c == null) return;
+            edit(c);
+            int idx = list.SelectedIndex;
+            list.Invalidate();
+            ShowButtons();   // 不重設名稱欄，免得打字時游標亂跳
+            app.ColorsChanged(Settings.Mode == Settings.FirstCustom + idx ? Settings.Mode : -1);
+        }
+
+        void DeleteColor()
+        {
+            int idx = list.SelectedIndex;
+            if (idx < 0) return;
+            int removed = Settings.FirstCustom + idx;
+            Settings.Custom.RemoveAt(idx);
+            // 正在用的顏色往前移，或被刪掉了就改回綠色
+            if (Settings.Mode == removed) Settings.Mode = 1;
+            else if (Settings.Mode > removed) Settings.Mode--;
+            if (Settings.LastMode == removed) Settings.LastMode = 1;
+            else if (Settings.LastMode > removed) Settings.LastMode--;
+            Reload(Math.Min(idx, Settings.Custom.Count - 1));
+            app.ColorsChanged(-1);
         }
     }
 
@@ -534,5 +907,14 @@ namespace EyeCare
 
         [DllImport("user32.dll")]
         public static extern bool DestroyIcon(IntPtr hIcon);
+
+        [DllImport("user32.dll")]
+        public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsWindowVisible(IntPtr hWnd);
     }
 }
