@@ -4,7 +4,7 @@
 //   - 用 Windows 內建「色彩濾鏡」同一套機制（Magnification API 的全螢幕色彩效果），幾乎不耗效能
 //   - 文字反轉「自動」：看目前使用中的視窗，偏亮（白底文件、網頁）→ 反轉成深底亮字；
 //     偏暗或中間（深色程式、影片、照片）→ 不反轉，亮度直接對應到顏色深淺
-//   - 最亮只到約 78%；判斷有遲滯、切換時慢慢換過去，不會一直閃
+//   - 亮度可調（預設最亮只到 78%）；判斷有遲滯、切換時慢慢換過去，不會一直閃
 //   - Ctrl+Alt+E：快速開關
 //
 // 編譯：build.bat（用 Windows 內建的 .NET Framework 4 編譯器，C# 5）
@@ -59,7 +59,8 @@ namespace EyeCare
         public static readonly Color[] Bg = { Color.Empty, Color.FromArgb(0x0A, 0x10, 0x0A), Color.FromArgb(0x12, 0x0C, 0x04) };
         public static readonly string[] InvertNames = { "自動（建議）", "全部反轉", "都不反轉" };
 
-        public const float MaxBright = 0.78f;     // 最亮只到 78%
+        public static float Brightness = 0.78f;  // 最亮的地方到幾成（預設 78%）
+        public static readonly int[] BrightLevels = { 40, 50, 60, 70, 78, 85, 100 };
         public const float InvertOn = 0.58f;      // 平均亮度高於這個 → 反轉
         public const float InvertOff = 0.42f;     // 低於這個才換回不反轉（中間不動＝遲滯）
 
@@ -77,12 +78,17 @@ namespace EyeCare
                     Mode = Convert.ToInt32(k.GetValue("Mode", 0));
                     LastMode = Convert.ToInt32(k.GetValue("LastMode", 1));
                     InvertMode = Convert.ToInt32(k.GetValue("InvertMode", 0));
+                    float b;
+                    if (float.TryParse(Convert.ToString(k.GetValue("Brightness", "0.78")), System.Globalization.NumberStyles.Float,
+                            System.Globalization.CultureInfo.InvariantCulture, out b))
+                        Brightness = b;
                 }
             }
             catch { }
             if (Mode < 0 || Mode > 2) Mode = 0;
             if (LastMode < 1 || LastMode > 2) LastMode = 1;
             if (InvertMode < 0 || InvertMode > 2) InvertMode = 0;
+            Brightness = Math.Max(0.3f, Math.Min(1f, Brightness));
         }
 
         public static void Save()
@@ -94,6 +100,7 @@ namespace EyeCare
                     k.SetValue("Mode", Mode, RegistryValueKind.DWord);
                     k.SetValue("LastMode", LastMode, RegistryValueKind.DWord);
                     k.SetValue("InvertMode", InvertMode, RegistryValueKind.DWord);
+                    k.SetValue("Brightness", Brightness.ToString(System.Globalization.CultureInfo.InvariantCulture));
                 }
             }
             catch { }
@@ -200,6 +207,30 @@ namespace EyeCare
                     it.Checked = (int)it.Tag == Settings.InvertMode;
             };
             menu.Items.Add(invMenu);
+
+            var brightMenu = new ToolStripMenuItem("亮度");
+            brightMenu.DropDown.Font = bigFont;
+            foreach (int level in Settings.BrightLevels)
+            {
+                int lv = level;
+                var item = new ToolStripMenuItem("　" + lv + "%" + (lv == 78 ? "（預設）" : ""));
+                item.Tag = lv;
+                item.Click += delegate
+                {
+                    Settings.Brightness = lv / 100f;
+                    Settings.Save();
+                    SetMatrix();
+                    brightMenu.Text = "亮度：" + lv + "%";
+                };
+                brightMenu.DropDownItems.Add(item);
+            }
+            brightMenu.DropDownOpening += delegate
+            {
+                foreach (ToolStripMenuItem it in brightMenu.DropDownItems)
+                    it.Checked = Math.Abs((int)it.Tag / 100f - Settings.Brightness) < 0.005f;
+            };
+            brightMenu.Text = "亮度：" + (int)Math.Round(Settings.Brightness * 100) + "%";
+            menu.Items.Add(brightMenu);
 
             var autoItem = new ToolStripMenuItem("開機時自動啟動");
             autoItem.Click += delegate { Settings.AutoStart = !Settings.AutoStart; };
@@ -395,7 +426,7 @@ namespace EyeCare
             else
             {
                 Color fgC = Settings.Fg[mode], bgC = Settings.Bg[mode];
-                float k = Settings.MaxBright / (Math.Max(fgC.R, Math.Max(fgC.G, fgC.B)) / 255f);
+                float k = Settings.Brightness / (Math.Max(fgC.R, Math.Max(fgC.G, fgC.B)) / 255f);
                 float[] fg = { fgC.R / 255f * k, fgC.G / 255f * k, fgC.B / 255f * k };
                 float[] bg = { bgC.R / 255f, bgC.G / 255f, bgC.B / 255f };
                 float[] lum = { 0.299f, 0.587f, 0.114f };

@@ -4,7 +4,7 @@
 //   - 每個視窗分開判斷：偏亮的視窗（白底文件、網頁）先反轉再上色 → 深底亮字；
 //     偏暗或中間的視窗（深色程式、影片、照片）不反轉，亮度直接對應到顏色深淺
 //   - 頂端列、Dock、桌布等不反轉，只上色
-//   - 最亮只到約 78%；判斷有遲滯、切換時慢慢換過去，不會一直閃
+//   - 亮度可調（預設最亮只到 78%）；判斷有遲滯、切換時慢慢換過去，不會一直閃
 //   - Ctrl+Alt+E：快速開關
 //
 // 上色是在顯示卡上做的（每個視窗多畫一次），一般使用感覺不到變慢。
@@ -21,6 +21,7 @@ import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
+import {Slider} from 'resource:///org/gnome/shell/ui/slider.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 const MODES = [
@@ -30,7 +31,8 @@ const MODES = [
 ];
 // 文字反轉：0＝自動（每個視窗看亮度）、1＝全部反轉、2＝都不反轉
 const INVERT_MODES = ['自動（建議）', '全部反轉', '都不反轉'];
-const MAX_BRIGHT = 0.78;        // 最亮只到 78%
+const MIN_BRIGHT = 0.3;         // 亮度可以調的範圍（最亮的地方到幾 %），預設 78%
+const MAX_BRIGHT = 1.0;
 const INVERT_ON = 0.58;         // 視窗平均亮度高於這個 → 反轉
 const INVERT_OFF = 0.42;        // 低於這個才換回不反轉（中間不動＝遲滯）
 const CHECK_MS = 700;           // 多久檢查一次視窗亮度
@@ -62,8 +64,8 @@ class TintEffect extends Shell.GLSLEffect {
         this.add_glsl_snippet(Shell.SnippetHook.FRAGMENT, decl, code, false);
     }
 
-    setColors({fg, bg}) {
-        const k = MAX_BRIGHT / Math.max(...fg);
+    setColors({fg, bg}, bright) {
+        const k = bright / Math.max(...fg);
         this.set_uniform_float(this._fgLoc, 3, fg.map(c => c * k));
         this.set_uniform_float(this._bgLoc, 3, bg.map(c => c / 255));
         this.queue_repaint();
@@ -139,8 +141,9 @@ class ScreenTint {
         return this._colors !== null;
     }
 
-    set(colors, invertMode) {
+    set(colors, invertMode, bright) {
         this._invertMode = invertMode;
+        this._bright = bright;
         if (!colors) {
             this._disable();
             return;
@@ -150,7 +153,7 @@ class ScreenTint {
         if (!wasActive)
             this._enable();
         for (const [actor, e] of this._entries) {
-            e.effect.setColors(colors);
+            e.effect.setColors(colors, bright);
             if (e.isWindow)
                 this._decide(actor, e, true);
         }
@@ -190,7 +193,7 @@ class ScreenTint {
         if (this._entries.has(actor) || !this._colors)
             return;
         const effect = new TintEffect();
-        effect.setColors(this._colors);
+        effect.setColors(this._colors, this._bright);
         effect.setInvert(0);
         actor.add_effect_with_name(EFFECT_NAME, effect);
         const e = {effect, isWindow, target: 0, value: 0};
@@ -331,6 +334,21 @@ class EyeCareIndicator extends PanelMenu.Button {
             return item;
         });
         this.menu.addMenuItem(this._invSub);
+
+        // 亮度滑桿
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        this._brightLabel = new PopupMenu.PopupMenuItem('', {reactive: false});
+        this.menu.addMenuItem(this._brightLabel);
+        const sliderItem = new PopupMenu.PopupBaseMenuItem({activate: false});
+        this._slider = new Slider(0);
+        this._slider.x_expand = true;
+        this._slider.accessible_name = '亮度';
+        sliderItem.add_child(this._slider);
+        this.menu.addMenuItem(sliderItem);
+        this._sliderId = this._slider.connect('notify::value', () => {
+            const v = MIN_BRIGHT + this._slider.value * (MAX_BRIGHT - MIN_BRIGHT);
+            this._settings.set_double('brightness', Math.round(v * 100) / 100);
+        });
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         this.menu.addMenuItem(new PopupMenu.PopupMenuItem('快速開關：Ctrl+Alt+E', {reactive: false}));
 
@@ -340,6 +358,14 @@ class EyeCareIndicator extends PanelMenu.Button {
 
     _refresh() {
         const mode = this._settings.get_uint('mode');
+        const bright = this._settings.get_double('brightness');
+        this._brightLabel.label.text = `亮度：${Math.round(bright * 100)}%`;
+        const sv = (bright - MIN_BRIGHT) / (MAX_BRIGHT - MIN_BRIGHT);
+        if (Math.abs(this._slider.value - sv) > 0.005) {
+            this._slider.block_signal_handler(this._sliderId);
+            this._slider.value = Math.min(1, Math.max(0, sv));
+            this._slider.unblock_signal_handler(this._sliderId);
+        }
         const inv = this._settings.get_uint('invert-mode');
         this._modeItems.forEach((it, i) => it.setOrnament(i === mode ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NO_DOT));
         this._invItems.forEach((it, i) => it.setOrnament(i === inv ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NO_DOT));
@@ -363,7 +389,7 @@ export default class EyeCareExtension extends Extension {
         Main.panel.addToStatusArea(this.uuid, this._indicator);
         this._apply();
         this._changedId = this._settings.connect('changed', (_s, key) => {
-            if (key === 'mode' || key === 'invert-mode')
+            if (key === 'mode' || key === 'invert-mode' || key === 'brightness')
                 this._apply();
         });
 
@@ -383,7 +409,8 @@ export default class EyeCareExtension extends Extension {
         const mode = this._settings.get_uint('mode');
         if (mode !== 0 && this._settings.get_uint('last-mode') !== mode)
             this._settings.set_uint('last-mode', mode);     // 記住，Ctrl+Alt+E 打開時用這個顏色
-        this._tint.set(MODES[mode]?.[1] ?? null, this._settings.get_uint('invert-mode'));
+        const bright = Math.min(MAX_BRIGHT, Math.max(MIN_BRIGHT, this._settings.get_double('brightness')));
+        this._tint.set(MODES[mode]?.[1] ?? null, this._settings.get_uint('invert-mode'), bright);
     }
 
     _toggle() {
