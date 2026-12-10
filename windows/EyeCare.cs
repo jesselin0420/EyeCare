@@ -4,10 +4,13 @@
 //   - 用 Windows 內建「色彩濾鏡」同一套機制（Magnification API 的全螢幕色彩效果），幾乎不耗效能
 //   - 文字反轉「自動」：看目前使用中的視窗，偏亮（白底文件、網頁）→ 反轉成深底亮字；
 //     偏暗或中間（深色程式、影片、照片）→ 不反轉，亮度直接對應到顏色深淺
-//     （Windows 的全螢幕色彩效果只能整個畫面一起換，沒辦法只反轉部分區塊）
+//     （Windows 的全螢幕色彩效果只能整個畫面一起換；個別區塊要反過來用 Ctrl+Alt+R）
 //   - 亮度可調（預設最亮只到 78%）；判斷有遲滯、要連續兩次一樣才切換、慢慢換過去，不會一直閃
 //   - 顏色：內建綠色、琥珀色，另外可以用調色盤新增自訂顏色
 //   - Ctrl+Alt+E：快速開關
+//   - Ctrl+Alt+R：框一個方塊，滑鼠移進方塊時整個螢幕暫時恢復彩色（看照片用；幾乎不耗效能）
+//     Ctrl+Alt+I：框一個方塊，方塊裡反轉成深底亮字（每秒重抓畫面 30 次，方塊越大越耗 CPU）
+//     方塊跟著視窗走，點一下已選的方塊就拿掉
 //
 // 編譯：build.bat（用 Windows 內建的 .NET Framework 4 編譯器，C# 5）
 
@@ -239,6 +242,9 @@ namespace EyeCare
         readonly System.Windows.Forms.Timer checkTimer = new System.Windows.Forms.Timer();
         readonly System.Windows.Forms.Timer fadeTimer = new System.Windows.Forms.Timer();
         readonly HotkeyWindow hotkey;
+        readonly RegionManager regions = new RegionManager();
+        RegionPicker picker;
+        bool colorHover;   // 滑鼠在「恢復彩色」的框裡：整個螢幕暫時恢復彩色
         readonly bool magOk;
         float invert, invertTarget;
         int appliedMode = -1;
@@ -264,7 +270,8 @@ namespace EyeCare
                 MessageBox.Show("無法啟動 Windows 的色彩效果功能（需要 Windows 8 以上）。", "EyeCare 護眼");
 
             BuildTray();
-            hotkey = new HotkeyWindow(Toggle);
+            hotkey = new HotkeyWindow(Toggle, PickRegion);
+            regions.HoverChanged += delegate(bool h) { colorHover = h; SetMatrix(); };
 
             checkTimer.Interval = 1000;
             checkTimer.Tick += delegate { CheckBrightness(false); };
@@ -339,6 +346,17 @@ namespace EyeCare
             brightMenu.Text = "亮度：" + (int)Math.Round(Settings.Brightness * 100) + "%";
             menu.Items.Add(brightMenu);
 
+            var colorItem = new ToolStripMenuItem("框選恢復彩色…　Ctrl+Alt+R");
+            colorItem.Click += delegate { PickRegion(true); };
+            menu.Items.Add(colorItem);
+            var invertItem = new ToolStripMenuItem("框選反轉…　Ctrl+Alt+I");
+            invertItem.Click += delegate { PickRegion(false); };
+            menu.Items.Add(invertItem);
+            var clearItem = new ToolStripMenuItem("清除所有區塊");
+            clearItem.Click += delegate { regions.Clear(); };
+            menu.Items.Add(clearItem);
+            menu.Items.Add(new ToolStripSeparator());
+
             var autoItem = new ToolStripMenuItem("開機時自動啟動");
             autoItem.Click += delegate { Settings.AutoStart = !Settings.AutoStart; };
             menu.Items.Add(autoItem);
@@ -351,6 +369,7 @@ namespace EyeCare
             {
                 RebuildModeItems();
                 autoItem.Checked = Settings.AutoStart;
+                clearItem.Enabled = regions.Count > 0;
             };
             RebuildModeItems();
 
@@ -405,6 +424,38 @@ namespace EyeCare
             Apply();
         }
 
+        // ── 選取區塊 ──
+        void PickRegion(bool colorKind)
+        {
+            if (picker != null) return;
+            if (Settings.Mode == 0 || !magOk)
+            {
+                tray.ShowBalloonTip(3000, "EyeCare 護眼", "護眼關著的時候不能選區塊，請先按 Ctrl+Alt+E 打開", ToolTipIcon.Info);
+                return;
+            }
+            using (new DpiScope())   // 用實際像素座標建立，縮放 125%、150% 時位置才對
+            {
+                picker = new RegionPicker(colorKind);
+                picker.FormClosed += delegate
+                {
+                    var p = picker;
+                    picker = null;
+                    p.Dispose();
+                    if (p.Result.HasValue)
+                    {
+                        if (!regions.Add(p.Result.Value, p.ColorKind))
+                            tray.ShowBalloonTip(3000, "EyeCare 護眼", "方塊要拉在程式視窗上（最多 " + RegionManager.Max + " 個區塊）", ToolTipIcon.Info);
+                    }
+                    else if (p.ClickPoint.HasValue)
+                    {
+                        regions.RemoveAt(p.ClickPoint.Value);
+                    }
+                };
+                picker.Show();
+                picker.Activate();
+            }
+        }
+
         void Toggle()
         {
             SetMode(Settings.Mode == 0 ? Settings.LastMode : 0);
@@ -421,6 +472,7 @@ namespace EyeCare
             if (modeChanged || Settings.InvertMode != 0) invert = invertTarget;   // 直接到位
             else if (invert != invertTarget) fadeTimer.Start();                  // 慢慢換過去
             SetMatrix();
+            regions.Enabled = Settings.Mode != 0 && magOk;
             UpdateTray();
         }
 
@@ -597,7 +649,8 @@ namespace EyeCare
             if (!magOk) return;
             var t = new float[25];
             int mode = Settings.Mode;
-            if (mode == 0)
+            regions.OutsideInverted = invert >= 0.5f;
+            if (mode == 0 || colorHover)
             {
                 for (int i = 0; i < 5; i++) t[i * 5 + i] = 1f;   // 原色
             }
@@ -627,6 +680,8 @@ namespace EyeCare
             checkTimer.Stop();
             fadeTimer.Stop();
             hotkey.Dispose();
+            if (picker != null) picker.Close();
+            regions.Dispose();
             if (colorsForm != null && !colorsForm.IsDisposed) colorsForm.Dispose();
             if (magOk)
             {
@@ -841,18 +896,28 @@ namespace EyeCare
         const int WM_HOTKEY = 0x0312;
         const uint MOD_ALT = 0x1, MOD_CONTROL = 0x2, MOD_NOREPEAT = 0x4000;
         readonly Action onHotkey;
+        readonly Action<bool> onRegion;   // true＝恢復彩色，false＝反轉
         public readonly bool Ok;
 
-        public HotkeyWindow(Action onHotkey)
+        public HotkeyWindow(Action onHotkey, Action<bool> onRegion)
         {
             this.onHotkey = onHotkey;
+            this.onRegion = onRegion;
             CreateHandle(new CreateParams());
             Ok = Native.RegisterHotKey(Handle, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, (uint)Keys.E);
+            Native.RegisterHotKey(Handle, 2, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, (uint)Keys.R);
+            Native.RegisterHotKey(Handle, 3, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, (uint)Keys.I);
         }
 
         protected override void WndProc(ref Message m)
         {
-            if (m.Msg == WM_HOTKEY) onHotkey();
+            if (m.Msg == WM_HOTKEY)
+            {
+                int id = m.WParam.ToInt32();
+                if (id == 2) onRegion(true);
+                else if (id == 3) onRegion(false);
+                else onHotkey();
+            }
             base.WndProc(ref m);
         }
 
@@ -861,8 +926,392 @@ namespace EyeCare
             if (Handle != IntPtr.Zero)
             {
                 Native.UnregisterHotKey(Handle, 1);
+                Native.UnregisterHotKey(Handle, 2);
+                Native.UnregisterHotKey(Handle, 3);
                 DestroyHandle();
             }
+        }
+    }
+
+    // ───────────────────────── 框選區塊（Ctrl+Alt+R 恢復彩色、Ctrl+Alt+I 反轉） ─────────────────────────
+    // 每個區塊是一個看不見、點得穿的小視窗，緊貼在目標視窗的正上方，跟著視窗走：
+    //   - 反轉：外面沒反轉時，每 1/30 秒把底下的畫面「反相」抓過來顯示，再被全螢幕色彩效果上色
+    //           → 深底亮字。外面已經反轉時不用做事，視窗藏起來。
+    //           抓畫面（BitBlt，不加 CAPTUREBLT）不會抓到分層視窗，所以不會抓到區塊視窗自己。
+    //   - 恢復彩色：Windows 的全螢幕色彩效果會把每個點都變成單色，沒辦法只讓一塊是彩色，
+    //           所以只畫一個金色細框；滑鼠移進框裡時，整個螢幕暫時恢復彩色（HoverChanged）。
+
+    // 暫時用實際像素座標（Per-Monitor DPI）；整個程式的視窗不受影響
+    class DpiScope : IDisposable
+    {
+        readonly IntPtr old;
+
+        public DpiScope()
+        {
+            try { old = Native.SetThreadDpiAwarenessContext(new IntPtr(-4)); }
+            catch (EntryPointNotFoundException) { old = IntPtr.Zero; }
+        }
+
+        public void Dispose()
+        {
+            if (old != IntPtr.Zero) Native.SetThreadDpiAwarenessContext(old);
+        }
+    }
+
+    class RegionHost : NativeWindow, IDisposable
+    {
+        const int Border = 3;
+        public readonly IntPtr Target;
+        public readonly bool ColorKind;   // true＝恢復彩色，false＝反轉
+        readonly int dx, dy, w, h;        // 相對於目標視窗左上角
+        IntPtr memDC, bmp, oldBmp, dibBits;
+        int bufW, bufH;
+        bool shown, frameDrawn;
+
+        public RegionHost(IntPtr target, bool colorKind, int dx, int dy, int w, int h)
+        {
+            Target = target;
+            ColorKind = colorKind;
+            this.dx = dx; this.dy = dy; this.w = w; this.h = h;
+            CreateHandle(new CreateParams
+            {
+                Caption = "EyeCare 區塊",
+                Style = unchecked((int)0x80000000),                       // WS_POPUP
+                ExStyle = 0x00080000 | 0x00000020 | 0x00000080 | 0x08000000, // LAYERED | TRANSPARENT | TOOLWINDOW | NOACTIVATE
+                Width = 1, Height = 1,
+            });
+        }
+
+        // 目標視窗看得到的時候，區塊目前在螢幕上的位置
+        public bool GetScreenRect(out Rectangle r)
+        {
+            r = Rectangle.Empty;
+            Native.RECT wr;
+            if (!Native.IsWindowVisible(Target) || Native.IsIconic(Target) || IsCloaked(Target) || !Native.GetWindowRect(Target, out wr))
+                return false;
+            int x = wr.Left + dx, y = wr.Top + dy;
+            r = new Rectangle(x, y, Math.Min(w, wr.Right - x), Math.Min(h, wr.Bottom - y));
+            return r.Width > 0 && r.Height > 0;
+        }
+
+        // show：要不要顯示（反轉區塊在外面已經反轉、或螢幕暫時恢復彩色時不顯示）
+        public void Update(bool show)
+        {
+            Rectangle r;
+            if (!show || !GetScreenRect(out r))
+            {
+                Hide();
+                return;
+            }
+            IntPtr screen = Native.GetDC(IntPtr.Zero);
+            try
+            {
+                if (r.Width != bufW || r.Height != bufH) MakeBuffer(screen, r.Width, r.Height);
+                var pos = new Native.POINT { X = r.X, Y = r.Y };
+                var size = new Native.SIZE { cx = r.Width, cy = r.Height };
+                var src = new Native.POINT();
+                if (ColorKind)
+                {
+                    if (!frameDrawn) DrawFrame(r.Width, r.Height);
+                    var blend = new Native.BLENDFUNCTION { SourceConstantAlpha = 255, AlphaFormat = 1 /* AC_SRC_ALPHA */ };
+                    Native.UpdateLayeredWindowAlpha(Handle, screen, ref pos, ref size, memDC, ref src, 0, ref blend, 2 /* ULW_ALPHA */);
+                }
+                else
+                {
+                    Native.BitBlt(memDC, 0, 0, r.Width, r.Height, screen, r.X, r.Y, 0x00330008 /* NOTSRCCOPY：反相 */);
+                    Native.UpdateLayeredWindow(Handle, screen, ref pos, ref size, memDC, ref src, 0, IntPtr.Zero, 4 /* ULW_OPAQUE */);
+                }
+            }
+            finally { Native.ReleaseDC(IntPtr.Zero, screen); }
+
+            // 疊在目標視窗正上方：別的視窗蓋住目標視窗時，也會一起蓋住區塊
+            IntPtr above = Native.GetWindow(Target, 3 /* GW_HWNDPREV */);
+            if (above != Handle || !shown)
+            {
+                IntPtr after = above == IntPtr.Zero || above == Handle || IsTopmost(above) ? IntPtr.Zero /* HWND_TOP */ : above;
+                Native.SetWindowPos(Handle, after, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0040);   // NOSIZE | NOMOVE | NOACTIVATE | SHOWWINDOW
+                shown = true;
+            }
+        }
+
+        void Hide()
+        {
+            if (!shown) return;
+            Native.ShowWindow(Handle, 0);
+            shown = false;
+        }
+
+        void MakeBuffer(IntPtr screen, int bw, int bh)
+        {
+            FreeBuffer();
+            memDC = Native.CreateCompatibleDC(screen);
+            if (ColorKind)
+            {
+                var bi = new Native.BITMAPINFOHEADER { biSize = 40, biWidth = bw, biHeight = -bh, biPlanes = 1, biBitCount = 32 };
+                bmp = Native.CreateDIBSection(screen, ref bi, 0, out dibBits, IntPtr.Zero, 0);
+            }
+            else
+            {
+                bmp = Native.CreateCompatibleBitmap(screen, bw, bh);
+            }
+            oldBmp = Native.SelectObject(memDC, bmp);
+            bufW = bw; bufH = bh;
+            frameDrawn = false;
+        }
+
+        // 金色細框，裡面全透明
+        void DrawFrame(int fw, int fh)
+        {
+            var px = new int[fw * fh];
+            int gold = unchecked((int)0xFFFFC800);
+            for (int y = 0; y < fh; y++)
+                for (int x = 0; x < fw; x++)
+                    if (x < Border || y < Border || x >= fw - Border || y >= fh - Border) px[y * fw + x] = gold;
+            if (dibBits != IntPtr.Zero) Marshal.Copy(px, 0, dibBits, px.Length);
+            frameDrawn = true;
+        }
+
+        void FreeBuffer()
+        {
+            if (memDC == IntPtr.Zero) return;
+            Native.SelectObject(memDC, oldBmp);
+            Native.DeleteObject(bmp);
+            Native.DeleteDC(memDC);
+            memDC = bmp = oldBmp = dibBits = IntPtr.Zero;
+            bufW = bufH = 0;
+        }
+
+        static bool IsCloaked(IntPtr hwnd)   // 在別的虛擬桌面
+        {
+            int cloaked;
+            try { return Native.DwmGetWindowAttribute(hwnd, 14 /* DWMWA_CLOAKED */, out cloaked, 4) == 0 && cloaked != 0; }
+            catch (DllNotFoundException) { return false; }
+        }
+
+        static bool IsTopmost(IntPtr hwnd)
+        {
+            return (Native.GetWindowLong(hwnd, -20 /* GWL_EXSTYLE */) & 0x8 /* WS_EX_TOPMOST */) != 0;
+        }
+
+        public void Dispose()
+        {
+            FreeBuffer();
+            DestroyHandle();
+        }
+    }
+
+    class RegionManager : IDisposable
+    {
+        public const int Max = 8;
+        readonly List<RegionHost> list = new List<RegionHost>();
+        readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 33 };
+        bool enabled, hover;
+
+        public event Action<bool> HoverChanged;   // 滑鼠進出「恢復彩色」的框
+
+        public RegionManager()
+        {
+            timer.Tick += delegate { Tick(); };
+        }
+
+        public int Count { get { return list.Count; } }
+
+        public bool Enabled
+        {
+            set { enabled = value; Tick(); }
+        }
+
+        // 全螢幕色彩效果目前是不是反轉的（反轉區塊只在外面沒反轉時才需要做事）
+        public bool OutsideInverted;
+
+        // r：實際像素的螢幕座標；方塊中心底下的視窗就是它跟著走的視窗
+        public bool Add(Rectangle r, bool colorKind)
+        {
+            if (list.Count >= Max) return false;
+            using (new DpiScope())
+            {
+                IntPtr target = WindowAt(new Point(r.X + r.Width / 2, r.Y + r.Height / 2));
+                Native.RECT wr;
+                if (target == IntPtr.Zero || !Native.GetWindowRect(target, out wr)) return false;
+                list.Add(new RegionHost(target, colorKind, r.X - wr.Left, r.Y - wr.Top, r.Width, r.Height));
+            }
+            Tick();
+            return true;
+        }
+
+        public bool RemoveAt(Point p)
+        {
+            using (new DpiScope())
+            {
+                for (int i = list.Count - 1; i >= 0; i--)
+                {
+                    Rectangle r;
+                    if (list[i].GetScreenRect(out r) && r.Contains(p))
+                    {
+                        list[i].Dispose();
+                        list.RemoveAt(i);
+                        Tick();
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        public void Clear()
+        {
+            foreach (var r in list) r.Dispose();
+            list.Clear();
+            Tick();
+        }
+
+        void Tick()
+        {
+            bool newHover = false;
+            using (new DpiScope())
+            {
+                for (int i = list.Count - 1; i >= 0; i--)
+                {
+                    if (!Native.IsWindow(list[i].Target))   // 視窗關掉了
+                    {
+                        list[i].Dispose();
+                        list.RemoveAt(i);
+                    }
+                }
+                if (enabled) newHover = MouseInColorRegion();
+                foreach (var r in list)
+                    r.Update(enabled && (r.ColorKind || (!OutsideInverted && !newHover)));
+            }
+            if (newHover != hover)
+            {
+                hover = newHover;
+                if (HoverChanged != null) HoverChanged(hover);
+            }
+            timer.Enabled = enabled && list.Count > 0;
+        }
+
+        // 滑鼠在「恢復彩色」的框裡，而且那裡看得到目標視窗（沒被別的視窗蓋住）
+        bool MouseInColorRegion()
+        {
+            Native.POINT c;
+            if (!Native.GetCursorPos(out c)) return false;
+            var p = new Point(c.X, c.Y);
+            IntPtr under = IntPtr.Zero;
+            foreach (var r in list)
+            {
+                Rectangle rect;
+                if (!r.ColorKind || !r.GetScreenRect(out rect) || !rect.Contains(p)) continue;
+                if (under == IntPtr.Zero) under = Native.GetAncestor(Native.WindowFromPoint(c), 2 /* GA_ROOT */);
+                if (under == r.Target) return true;
+            }
+            return false;
+        }
+
+        static readonly HashSet<string> ShellClasses = new HashSet<string> { "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd" };
+
+        static IntPtr WindowAt(Point p)
+        {
+            IntPtr h = Native.GetAncestor(Native.WindowFromPoint(new Native.POINT { X = p.X, Y = p.Y }), 2 /* GA_ROOT */);
+            if (h == IntPtr.Zero) return IntPtr.Zero;
+            uint pid;
+            Native.GetWindowThreadProcessId(h, out pid);
+            if (pid == (uint)System.Diagnostics.Process.GetCurrentProcess().Id) return IntPtr.Zero;
+            var cls = new StringBuilder(64);
+            Native.GetClassName(h, cls, cls.Capacity);
+            return ShellClasses.Contains(cls.ToString()) ? IntPtr.Zero : h;
+        }
+
+        public void Dispose()
+        {
+            timer.Stop();
+            timer.Dispose();
+            enabled = false;
+            Clear();
+        }
+    }
+
+    // 拉方塊用的全螢幕半透明視窗（要在 DpiScope 裡建立）
+    class RegionPicker : Form
+    {
+        static readonly Color Hole = Color.FromArgb(255, 0, 255);
+        // 用屬性不用欄位：Form 是 MarshalByRefObject，直接讀欄位的成員編譯器會警告（CS1690）
+        public Rectangle? Result { get; private set; }
+        public Point? ClickPoint { get; private set; }
+        public bool ColorKind { get; private set; }
+        Point? start;
+        Rectangle sel;
+        readonly Font hintFont = new Font("Microsoft JhengHei UI", 16f);
+
+        public RegionPicker(bool colorKind)
+        {
+            ColorKind = colorKind;
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            TopMost = true;
+            StartPosition = FormStartPosition.Manual;
+            Bounds = SystemInformation.VirtualScreen;
+            BackColor = Color.Black;
+            Opacity = 0.45;
+            TransparencyKey = Hole;      // 選起來的地方挖空，看得清楚
+            Cursor = Cursors.Cross;
+            DoubleBuffered = true;
+            KeyPreview = true;
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Escape) Close();
+            base.OnKeyDown(e);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Right) { Close(); return; }
+            if (e.Button == MouseButtons.Left) { start = e.Location; sel = Rectangle.Empty; }
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            if (!start.HasValue) return;
+            var s = start.Value;
+            var old = sel;
+            sel = Rectangle.FromLTRB(Math.Min(s.X, e.X), Math.Min(s.Y, e.Y), Math.Max(s.X, e.X), Math.Max(s.Y, e.Y));
+            var dirty = Rectangle.Union(old, sel);
+            dirty.Inflate(4, 4);
+            Invalidate(dirty);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            if (!start.HasValue || e.Button != MouseButtons.Left) return;
+            var b = Bounds;
+            if (sel.Width < 6 && sel.Height < 6)
+                ClickPoint = new Point(b.X + e.X, b.Y + e.Y);
+            else
+                Result = new Rectangle(b.X + sel.X, b.Y + sel.Y, sel.Width, sel.Height);
+            Close();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            string hint = (ColorKind ? "拉一個方塊：滑鼠移進方塊時恢復彩色" : "拉一個方塊：裡面反轉成深底亮字") +
+                          "　　點一下已選的區塊：拿掉　　Esc：取消";
+            var size = e.Graphics.MeasureString(hint, hintFont);
+            var scr = Screen.PrimaryScreen.Bounds;
+            float hx = scr.X - Bounds.X + (scr.Width - size.Width) / 2, hy = scr.Y - Bounds.Y + 60;
+            e.Graphics.FillRectangle(Brushes.DimGray, hx - 16, hy - 10, size.Width + 32, size.Height + 20);
+            e.Graphics.DrawString(hint, hintFont, Brushes.White, hx, hy);
+            if (sel.Width > 0 && sel.Height > 0)
+            {
+                using (var b = new SolidBrush(Hole)) e.Graphics.FillRectangle(b, sel);
+                using (var p = new Pen(Color.Gold, 3)) e.Graphics.DrawRectangle(p, sel);
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) hintFont.Dispose();
+            base.Dispose(disposing);
         }
     }
 
@@ -877,6 +1326,50 @@ namespace EyeCare
 
         [StructLayout(LayoutKind.Sequential)]
         public struct RECT { public int Left, Top, Right, Bottom; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct POINT { public int X, Y; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SIZE { public int cx, cy; }
+
+        [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr ctx);
+        [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr hWnd);
+        [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr hWnd, IntPtr hdc);
+        [DllImport("gdi32.dll")] public static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+        [DllImport("gdi32.dll")] public static extern IntPtr CreateCompatibleBitmap(IntPtr hdc, int w, int h);
+        [DllImport("gdi32.dll")] public static extern IntPtr SelectObject(IntPtr hdc, IntPtr obj);
+        [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr obj);
+        [DllImport("gdi32.dll")] public static extern bool DeleteDC(IntPtr hdc);
+        [DllImport("gdi32.dll")] public static extern bool BitBlt(IntPtr dst, int x, int y, int w, int h, IntPtr src, int sx, int sy, uint rop);
+        [DllImport("user32.dll")]
+        public static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr hdcDst, ref POINT pos, ref SIZE size,
+            IntPtr hdcSrc, ref POINT src, int key, IntPtr blend, int flags);
+        [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
+        [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hWnd, uint cmd);
+        [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int cmd);
+        [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hWnd, uint flags);
+        [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT p);
+        [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr hWnd, int index);
+        [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out int value, int size);
+        [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
+        [DllImport("user32.dll", EntryPoint = "UpdateLayeredWindow")]
+        public static extern bool UpdateLayeredWindowAlpha(IntPtr hwnd, IntPtr hdcDst, ref POINT pos, ref SIZE size,
+            IntPtr hdcSrc, ref POINT src, int key, ref BLENDFUNCTION blend, int flags);
+        [DllImport("gdi32.dll")]
+        public static extern IntPtr CreateDIBSection(IntPtr hdc, ref BITMAPINFOHEADER bi, uint usage, out IntPtr bits, IntPtr section, uint offset);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct BLENDFUNCTION { public byte BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct BITMAPINFOHEADER
+        {
+            public int biSize, biWidth, biHeight;
+            public short biPlanes, biBitCount;
+            public int biCompression, biSizeImage, biXPelsPerMeter, biYPelsPerMeter, biClrUsed, biClrImportant;
+        }
+
 
         [DllImport("Magnification.dll")]
         public static extern bool MagInitialize();
