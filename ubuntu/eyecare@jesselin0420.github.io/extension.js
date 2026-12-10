@@ -8,6 +8,9 @@
 //   - 頂端列、Dock、桌布等不反轉，只上色
 //   - 亮度可調（預設最亮只到 78%）
 //   - Ctrl+Alt+E：快速開關
+//   - Ctrl+Alt+R：用滑鼠拉一個方塊，方塊裡恢復原本的彩色（看照片用）
+//     Ctrl+Alt+I：拉一個方塊，方塊裡一定反轉成深底亮字
+//     方塊跟著視窗走，點一下已選的方塊就拿掉
 //
 // 上色是在顯示卡上做的（每個視窗多畫一次），一般使用感覺不到變慢。
 
@@ -59,6 +62,13 @@ const LOCAL_HI = 0.68;
 const LOCAL_RADIUS = [5, 11, 18, 26, 36];   // 看周圍多大一塊（像素）：五圈，每圈 12 個點
 const EFFECT_NAME = 'eyecare-tint';
 const TOGGLE_KEY = '<Control><Alt>e';   // 快速開關
+const COLOR_KEY = '<Control><Alt>r';    // 框選：恢復彩色
+const INVERT_KEY = '<Control><Alt>i';   // 框選：反轉
+const REGION_KINDS = {
+    color: {name: '恢復彩色', hint: '拉一個方塊：裡面恢復原本的彩色'},
+    invert: {name: '反轉', hint: '拉一個方塊：裡面反轉成深底亮字'},
+};
+const MAX_REGIONS = 8;                  // 每個視窗最多幾個區塊（著色器裡的陣列大小）
 
 function ringSamples() {
     // 產生著色器裡取樣周圍點的程式碼；每圈錯開角度，免得出現花紋
@@ -82,14 +92,23 @@ class TintEffect extends Shell.GLSLEffect {
         this._invLoc = this.get_uniform_location('invert');
         this._localLoc = this.get_uniform_location('local');
         this._pxLoc = this.get_uniform_location('px');
+        this._rectsLoc = this.get_uniform_location('rects');
+        this._nrectLoc = this.get_uniform_location('nrect');
+        this._kindsLoc = this.get_uniform_location('kinds');
         this._texSize = [0, 0];
+        this._nrect = 0;
+        this.regionSource = null;   // () => [{x,y,w,h,kind}]，視窗內的座標
+        this.set_uniform_float(this._nrectLoc, 1, [0]);
     }
 
     vfunc_build_pipeline() {
-        const decl = 'uniform vec3 fg; uniform vec3 bg; uniform float invert; uniform float local; uniform vec2 px;\n';
+        const decl = 'uniform vec3 fg; uniform vec3 bg; uniform float invert; uniform float local; uniform vec2 px;\n' +
+            `uniform vec4 rects[${MAX_REGIONS}]; uniform float kinds[${MAX_REGIONS}]; uniform float nrect;\n`;
         // 顏色是預乘 alpha 的，先還原；半透明的地方（陰影、圓角邊）不反轉，免得陰影變成發光
         const code = `
             const vec3 W = vec3(0.299, 0.587, 0.114);
+            vec4 orig = cogl_color_out;
+            float keep = 0.0;   // 1＝恢復彩色的區塊：不上色
             float a = cogl_color_out.a;
             vec3 c = a > 0.0 ? cogl_color_out.rgb / a : vec3(0.0);
             float l = dot(c, W);
@@ -102,9 +121,23 @@ class TintEffect extends Shell.GLSLEffect {
                 float m = n > 0.0 ? s / n : 0.0;
                 inv = smoothstep(${LOCAL_LO.toFixed(3)}, ${LOCAL_HI.toFixed(3)}, m);
             }
+            // 使用者框的區塊（後面框的優先）：kinds 0＝恢復彩色，1＝反轉
+            if (nrect > 0.5) {
+                vec2 q = cogl_tex_coord_in[0].st;
+                for (int i = ${MAX_REGIONS - 1}; i >= 0; i--) {
+                    if (float(i) < nrect && q.x >= rects[i].x && q.y >= rects[i].y &&
+                        q.x < rects[i].z && q.y < rects[i].w) {
+                        if (kinds[i] < 0.5)
+                            keep = 1.0;
+                        else
+                            inv = 1.0;
+                        break;
+                    }
+                }
+            }
             inv *= smoothstep(0.85, 1.0, a);
             l = mix(l, 1.0 - l, inv);
-            cogl_color_out = vec4(mix(bg, fg, l) * a, a);
+            cogl_color_out = keep > 0.5 ? orig : vec4(mix(bg, fg, l) * a, a);
         `;
         this.add_glsl_snippet(Shell.SnippetHook.FRAGMENT, decl, code, false);
     }
@@ -113,7 +146,40 @@ class TintEffect extends Shell.GLSLEffect {
     // 拖曳視窗時另一個螢幕就會留下殘影
     vfunc_paint(node, paintContext, flags) {
         this._updatePixelSize();
+        this._updateRegions();
         super.vfunc_paint(node, paintContext, flags | Clutter.EffectPaintFlags.ACTOR_DIRTY);
+    }
+
+    // 區塊（視窗內座標）換成貼圖座標。特效的暫存畫面是 paint box 往外擴：
+    // 跟 Clutter 的 _clutter_actor_box_enlarge_for_effects 一樣（右下角 +0.75 取整，寬高 +3）
+    _updateRegions() {
+        const list = this.regionSource?.() ?? [];
+        const actor = this.get_actor();
+        let n = 0;
+        const vals = new Array(MAX_REGIONS * 4).fill(0);
+        const kinds = new Array(MAX_REGIONS).fill(0);
+        if (list.length && actor) {
+            const [ok, box] = actor.get_paint_box();
+            if (ok) {
+                const bw = Math.round(box.x2 - box.x1) + 3, bh = Math.round(box.y2 - box.y1) + 3;
+                const bx = Math.ceil(box.x2 + 0.75) - bw, by = Math.ceil(box.y2 + 0.75) - bh;
+                const [ax, ay] = actor.get_transformed_position();
+                for (const r of list.slice(0, MAX_REGIONS)) {
+                    vals[n * 4] = (ax + r.x - bx) / bw;
+                    vals[n * 4 + 1] = (ay + r.y - by) / bh;
+                    vals[n * 4 + 2] = (ax + r.x + r.w - bx) / bw;
+                    vals[n * 4 + 3] = (ay + r.y + r.h - by) / bh;
+                    kinds[n] = r.kind === 'invert' ? 1 : 0;
+                    n++;
+                }
+            }
+        }
+        if (n === 0 && this._nrect === 0)
+            return;
+        this.set_uniform_float(this._rectsLoc, 4, vals);
+        this.set_uniform_float(this._kindsLoc, 1, kinds);
+        this.set_uniform_float(this._nrectLoc, 1, [n]);
+        this._nrect = n;
     }
 
     // 取樣周圍的點要知道一個像素在貼圖座標裡多大
@@ -175,6 +241,7 @@ class ScreenTint {
         this._signals = [];
         this._colors = null;
         this._invertMode = 0;
+        this._regions = new Map();      // MetaWindow → {list: [{x,y,w,h}], unmanagedId}
     }
 
     get active() {
@@ -241,6 +308,10 @@ class ScreenTint {
         const e = {effect, isWindow};
         effect.setColors(this._colors, this._bright);
         effect.setInvert(this._invertFor(actor, e));
+        if (isWindow && actor.meta_window) {
+            const win = actor.meta_window;
+            effect.regionSource = () => this._regions.get(win)?.list ?? [];
+        }
         actor.add_effect_with_name(EFFECT_NAME, effect);
         e.destroyId = actor.connect('destroy', () => this._entries.delete(actor));
         // 視窗標題可能晚一點才設定（桌面圖示那層靠標題認）
@@ -275,15 +346,192 @@ class ScreenTint {
         this._colors = null;
     }
 
+    // ── 使用者選的區塊（跟著視窗走） ──
+
+    // 點 (x, y) 底下最上層的一般程式視窗
+    windowAt(x, y) {
+        const ws = global.workspace_manager.get_active_workspace();
+        const actors = global.get_window_actors().slice().reverse();
+        for (const a of actors) {
+            const w = a.meta_window;
+            if (!w || !a.visible || w.minimized || !isAppWindow(a) || !w.located_on_workspace(ws))
+                continue;
+            const f = w.get_frame_rect();
+            if (x >= f.x && y >= f.y && x < f.x + f.width && y < f.y + f.height)
+                return a;
+        }
+        return null;
+    }
+
+    // 螢幕上的方塊 → 記在那個視窗上；回傳 false 表示底下沒有視窗或區塊太多
+    addRegion(x, y, w, h, kind) {
+        const actor = this.windowAt(x + w / 2, y + h / 2);
+        if (!actor)
+            return false;
+        const win = actor.meta_window;
+        let r = this._regions.get(win);
+        if (!r) {
+            r = {list: [], unmanagedId: win.connect('unmanaged', () => this._dropWindow(win))};
+            this._regions.set(win, r);
+        }
+        if (r.list.length >= MAX_REGIONS)
+            return false;
+        const [ax, ay] = actor.get_transformed_position();
+        r.list.push({x: Math.round(x - ax), y: Math.round(y - ay), w: Math.round(w), h: Math.round(h), kind});
+        this._repaint();
+        return true;
+    }
+
+    // 點一下已經選的區塊 → 拿掉；回傳有沒有拿掉
+    removeRegionAt(x, y) {
+        const actor = this.windowAt(x, y);
+        const r = actor && this._regions.get(actor.meta_window);
+        if (!r)
+            return false;
+        const [ax, ay] = actor.get_transformed_position();
+        const i = r.list.findLastIndex(q => x >= ax + q.x && y >= ay + q.y &&
+            x < ax + q.x + q.w && y < ay + q.y + q.h);
+        if (i < 0)
+            return false;
+        r.list.splice(i, 1);
+        if (!r.list.length)
+            this._dropWindow(actor.meta_window);
+        this._repaint();
+        return true;
+    }
+
+    clearRegions() {
+        for (const win of [...this._regions.keys()])
+            this._dropWindow(win);
+        this._repaint();
+    }
+
+    get regionCount() {
+        let n = 0;
+        for (const r of this._regions.values())
+            n += r.list.length;
+        return n;
+    }
+
+    _dropWindow(win) {
+        const r = this._regions.get(win);
+        if (!r)
+            return;
+        this._regions.delete(win);
+        win.disconnect(r.unmanagedId);
+    }
+
+    _repaint() {
+        for (const e of this._entries.values())
+            e.effect.queue_repaint();
+    }
+
     destroy() {
+        this.clearRegions();
         this._disable();
+    }
+}
+
+// ── Ctrl+Alt+R / Ctrl+Alt+I：用滑鼠拉一個方塊（點一下已有的區塊＝拿掉，Esc＝取消） ──
+class RegionPicker {
+    constructor(onDone) {
+        this._onDone = onDone;    // (rect | null, clickPoint | null, kind)
+    }
+
+    get active() {
+        return !!this._actor;
+    }
+
+    start(kind) {
+        if (this._actor)
+            return;
+        this._kind = kind;
+        this._actor = new St.Widget({
+            reactive: true, x: 0, y: 0, width: global.stage.width, height: global.stage.height,
+            style: 'background-color: rgba(0, 0, 0, 0.18);',
+        });
+        this._box = new St.Widget({
+            visible: false,
+            style: 'border: 2px solid rgb(255, 200, 0); background-color: rgba(255, 200, 0, 0.15);',
+        });
+        this._hint = new St.Label({
+            text: `${REGION_KINDS[kind].hint}　點一下已選的區塊：拿掉　Esc：取消`,
+            style: 'background-color: rgba(0,0,0,0.8); color: white; padding: 0.6em 1.2em; ' +
+                'border-radius: 0.6em; font-size: 1.3em;',
+        });
+        this._actor.add_child(this._box);
+        this._actor.add_child(this._hint);
+        Main.uiGroup.add_child(this._actor);
+        const mon = Main.layoutManager.primaryMonitor;
+        this._hint.set_position(Math.round(mon.x + (mon.width - this._hint.width) / 2), mon.y + 60);
+
+        this._grab = Main.pushModal(this._actor);
+        if (this._grab.get_seat_state() !== Clutter.GrabState.ALL) {
+            this._finish(null, null);
+            return;
+        }
+        global.display.set_cursor(Meta.Cursor.CROSSHAIR);
+        this._start = null;
+        this._actor.connect('button-press-event', (_a, ev) => {
+            if (ev.get_button() !== 1)
+                return Clutter.EVENT_STOP;
+            this._start = ev.get_coords();
+            return Clutter.EVENT_STOP;
+        });
+        this._actor.connect('motion-event', (_a, ev) => {
+            if (this._start) {
+                const r = this._rect(ev.get_coords());
+                this._box.set_position(r.x, r.y);
+                this._box.set_size(Math.max(r.w, 1), Math.max(r.h, 1));
+                this._box.show();
+            }
+            return Clutter.EVENT_STOP;
+        });
+        this._actor.connect('button-release-event', (_a, ev) => {
+            if (!this._start || ev.get_button() !== 1)
+                return Clutter.EVENT_STOP;
+            const end = ev.get_coords();
+            const r = this._rect(end);
+            if (r.w < 6 && r.h < 6)
+                this._finish(null, end);
+            else
+                this._finish(r, null);
+            return Clutter.EVENT_STOP;
+        });
+        this._actor.connect('key-press-event', (_a, ev) => {
+            if (ev.get_key_symbol() === Clutter.KEY_Escape)
+                this._finish(null, null);
+            return Clutter.EVENT_STOP;
+        });
+    }
+
+    _rect([x, y]) {
+        const [sx, sy] = this._start;
+        return {x: Math.min(sx, x), y: Math.min(sy, y), w: Math.abs(x - sx), h: Math.abs(y - sy)};
+    }
+
+    _finish(rect, click) {
+        if (!this._actor)
+            return;
+        if (this._grab) {
+            Main.popModal(this._grab);
+            this._grab = null;
+        }
+        global.display.set_cursor(Meta.Cursor.DEFAULT);
+        this._actor.destroy();
+        this._actor = null;
+        this._onDone(rect, click, this._kind);
+    }
+
+    destroy() {
+        this._finish(null, null);
     }
 }
 
 // ── 頂端列的圖示和選單 ──
 const EyeCareIndicator = GObject.registerClass(
 class EyeCareIndicator extends PanelMenu.Button {
-    _init(settings, openPrefs) {
+    _init(settings, openPrefs, pickRegion, clearRegions) {   // pickRegion(kind)
         super._init(0.0, 'EyeCare');
         this._settings = settings;
         this._icon = new St.Icon({icon_name: 'view-reveal-symbolic', style_class: 'system-status-icon'});
@@ -323,6 +571,16 @@ class EyeCareIndicator extends PanelMenu.Button {
             const v = MIN_BRIGHT + this._slider.value * (MAX_BRIGHT - MIN_BRIGHT);
             this._settings.set_double('brightness', Math.round(v * 100) / 100);
         });
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        const colorItem = new PopupMenu.PopupMenuItem('框選恢復彩色… Ctrl+Alt+R');
+        colorItem.connect('activate', () => pickRegion('color'));
+        this.menu.addMenuItem(colorItem);
+        const invertItem = new PopupMenu.PopupMenuItem('框選反轉… Ctrl+Alt+I');
+        invertItem.connect('activate', () => pickRegion('invert'));
+        this.menu.addMenuItem(invertItem);
+        const clearItem = new PopupMenu.PopupMenuItem('清除所有區塊');
+        clearItem.connect('activate', () => clearRegions());
+        this.menu.addMenuItem(clearItem);
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         this.menu.addMenuItem(new PopupMenu.PopupMenuItem('快速開關：Ctrl+Alt+E', {reactive: false}));
 
@@ -384,7 +642,9 @@ export default class EyeCareExtension extends Extension {
     enable() {
         this._settings = this.getSettings();
         this._tint = new ScreenTint();
-        this._indicator = new EyeCareIndicator(this._settings, () => this.openPreferences());
+        this._picker = new RegionPicker((rect, click, kind) => this._onPicked(rect, click, kind));
+        this._indicator = new EyeCareIndicator(this._settings, () => this.openPreferences(),
+            kind => this._pickRegion(kind), () => this._tint.clearRegions());
         Main.panel.addToStatusArea(this.uuid, this._indicator);
         this._apply();
         this._changedId = this._settings.connect('changed', (_s, key) => {
@@ -398,10 +658,43 @@ export default class EyeCareExtension extends Extension {
             Main.wm.allowKeybinding(Meta.external_binding_name_for_action(this._accel),
                 Shell.ActionMode.NORMAL | Shell.ActionMode.OVERVIEW | Shell.ActionMode.POPUP);
         }
+        // Ctrl+Alt+R 框選恢復彩色、Ctrl+Alt+I 框選反轉
+        this._regionAccels = {};
+        for (const [kind, key] of [['color', COLOR_KEY], ['invert', INVERT_KEY]]) {
+            const id = global.display.grab_accelerator(key, Meta.KeyBindingFlags.NONE);
+            if (!id)
+                continue;
+            Main.wm.allowKeybinding(Meta.external_binding_name_for_action(id),
+                Shell.ActionMode.NORMAL | Shell.ActionMode.OVERVIEW);
+            this._regionAccels[id] = kind;
+        }
         this._accelId = global.display.connect('accelerator-activated', (_d, action) => {
             if (action === this._accel)
                 this._toggle();
+            else if (this._regionAccels[action])
+                this._pickRegion(this._regionAccels[action]);
         });
+    }
+
+    _pickRegion(kind) {
+        if (this._settings.get_uint('mode') === 0) {
+            Main.notify('EyeCare 護眼', '護眼關著的時候不能選區塊，請先按 Ctrl+Alt+E 打開');
+            return;
+        }
+        if (Main.overview.visible)
+            Main.overview.hide();
+        this._picker.start(kind);
+    }
+
+    _onPicked(rect, click, kind) {
+        if (!this._tint)
+            return;
+        if (rect) {
+            if (!this._tint.addRegion(rect.x, rect.y, rect.w, rect.h, kind))
+                Main.notify('EyeCare 護眼', `方塊要拉在程式視窗上（每個視窗最多 ${MAX_REGIONS} 個區塊）`);
+        } else if (click) {
+            this._tint.removeRegionAt(click[0], click[1]);
+        }
     }
 
     _apply() {
@@ -430,6 +723,13 @@ export default class EyeCareExtension extends Extension {
             global.display.ungrab_accelerator(this._accel);
             this._accel = 0;
         }
+        for (const id of Object.keys(this._regionAccels).map(Number)) {
+            Main.wm.allowKeybinding(Meta.external_binding_name_for_action(id), Shell.ActionMode.NONE);
+            global.display.ungrab_accelerator(id);
+        }
+        this._regionAccels = {};
+        this._picker.destroy();
+        this._picker = null;
         this._settings.disconnect(this._changedId);
         this._tint.destroy();
         this._tint = null;
