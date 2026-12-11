@@ -24,11 +24,110 @@ namespace EyeCare
     // 給著色器的參數（畫面執行緒建立新的一份，各螢幕的執行緒只讀）
     class OverlayParams
     {
-        public float[] Fg = { 0.2f, 0.78f, 0.4f }, Bg = { 0.04f, 0.06f, 0.04f };   // 全螢幕色彩效果用的顏色（倒算用）
+        public float[] Fg = { 0.2f, 0.78f, 0.4f }, Bg = { 0.04f, 0.06f, 0.04f };   // 字色、底色（已經算進亮度）
         public float Lo = 0.58f, Hi = 0.68f;   // 周圍平均亮度從 Lo 到 Hi 之間，慢慢從「不反轉」變成「反轉」
         public float Contrast = 1f;
-        public bool Passthrough;                // 原色（滑鼠在「恢復彩色」的框裡）
-        public Rectangle[] InvertRects = new Rectangle[0];   // 框選反轉的區塊，螢幕實際像素座標
+        // 截到的畫面已經被全螢幕色彩效果上色了（剛啟動、還沒換手的時候）：要倒算回原本的亮度
+        public bool Decode = true;
+        public RegionSpec[] Regions = new RegionSpec[0];   // 框選的區塊（後面的優先）
+    }
+
+    // 框選的區塊：記在視窗上（相對視窗左上角，實際像素），跟 Ubuntu 版一樣跟著視窗走
+    class RegionSpec
+    {
+        public IntPtr Target;
+        public int Dx, Dy, W, H;
+        public bool Color;   // true＝恢復彩色，false＝反轉
+
+        public override string ToString()
+        {
+            return Target + ":" + Dx + "," + Dy + "," + W + "," + H + (Color ? "c" : "i");
+        }
+    }
+
+    // 算出框選區塊現在在螢幕上「看得到」的部分：目標視窗的位置 + 扣掉蓋在它上面的視窗
+    // （在各螢幕的執行緒裡每一格畫面都算一次，視窗拖動時區塊才跟得上）
+    static class RegionGeometry
+    {
+        static readonly uint myPid = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
+
+        public static void Visible(RegionSpec[] specs, int max, List<Rectangle> rects, List<bool> colors)
+        {
+            rects.Clear();
+            colors.Clear();
+            foreach (var r in specs)
+            {
+                Rectangle area;
+                if (!TargetArea(r, out area)) continue;
+                var parts = new List<Rectangle> { area };
+                for (IntPtr h = Native.GetWindow(r.Target, 3 /* GW_HWNDPREV */); h != IntPtr.Zero && parts.Count > 0;
+                     h = Native.GetWindow(h, 3))
+                {
+                    Rectangle cover;
+                    if (Covers(h, out cover)) parts = Subtract(parts, cover);
+                }
+                foreach (var part in parts)
+                {
+                    if (rects.Count >= max) return;
+                    rects.Add(part);
+                    colors.Add(r.Color);
+                }
+            }
+        }
+
+        static bool TargetArea(RegionSpec r, out Rectangle area)
+        {
+            area = Rectangle.Empty;
+            Native.RECT wr;
+            if (!Native.IsWindow(r.Target) || !Native.IsWindowVisible(r.Target) || Native.IsIconic(r.Target) ||
+                Cloaked(r.Target) || !Native.GetWindowRect(r.Target, out wr))
+                return false;
+            int x = wr.Left + r.Dx, y = wr.Top + r.Dy;
+            area = Rectangle.FromLTRB(x, y, Math.Min(x + r.W, wr.Right), Math.Min(y + r.H, wr.Bottom));
+            return area.Width > 0 && area.Height > 0;
+        }
+
+        // 這個視窗會不會蓋住底下的東西；cover 是它看得到的框（不含 Windows 10/11 看不見的拉伸邊）
+        static bool Covers(IntPtr h, out Rectangle cover)
+        {
+            cover = Rectangle.Empty;
+            if (!Native.IsWindowVisible(h) || Native.IsIconic(h) || Cloaked(h)) return false;
+            int ex = Native.GetWindowLong(h, -20 /* GWL_EXSTYLE */);
+            if ((ex & 0x00080020) == 0x00080020) return false;   // LAYERED + TRANSPARENT：滑鼠點得穿的疊加層
+            uint pid;
+            Native.GetWindowThreadProcessId(h, out pid);
+            if (pid == myPid) return false;                       // 自己的視窗（顯示卡模式的疊加層、選單…）
+            Native.RECT b;
+            bool ok;
+            try { ok = Native.DwmGetWindowAttribute(h, 9 /* DWMWA_EXTENDED_FRAME_BOUNDS */, out b, 16) == 0; }
+            catch (DllNotFoundException) { ok = false; b = new Native.RECT(); }
+            if (!ok && !Native.GetWindowRect(h, out b)) return false;
+            cover = Rectangle.FromLTRB(b.Left, b.Top, b.Right, b.Bottom);
+            return cover.Width > 0 && cover.Height > 0;
+        }
+
+        static bool Cloaked(IntPtr h)
+        {
+            int c;
+            try { return Native.DwmGetWindowAttribute(h, 14 /* DWMWA_CLOAKED */, out c, 4) == 0 && c != 0; }
+            catch (DllNotFoundException) { return false; }
+        }
+
+        // 每個方塊扣掉 cut，剩下的切成最多 4 塊
+        static List<Rectangle> Subtract(List<Rectangle> parts, Rectangle cut)
+        {
+            var res = new List<Rectangle>();
+            foreach (var a in parts)
+            {
+                var i = Rectangle.Intersect(a, cut);
+                if (i.Width <= 0 || i.Height <= 0) { res.Add(a); continue; }
+                if (i.Top > a.Top) res.Add(Rectangle.FromLTRB(a.Left, a.Top, a.Right, i.Top));
+                if (i.Bottom < a.Bottom) res.Add(Rectangle.FromLTRB(a.Left, i.Bottom, a.Right, a.Bottom));
+                if (i.Left > a.Left) res.Add(Rectangle.FromLTRB(a.Left, i.Top, i.Left, i.Bottom));
+                if (i.Right < a.Right) res.Add(Rectangle.FromLTRB(i.Right, i.Top, a.Right, i.Bottom));
+            }
+            return res;
+        }
     }
 
     class GpuOverlay : IDisposable
@@ -69,6 +168,16 @@ namespace EyeCare
         public void SetParams(OverlayParams p)
         {
             foreach (var w in workers) w.Params = p;
+        }
+
+        // 每個螢幕都已經畫出第一格了：可以把全螢幕色彩效果關掉，改由這裡上色
+        public bool Ready
+        {
+            get
+            {
+                foreach (var w in workers) if (!w.Presented) return false;
+                return workers.Count > 0;
+            }
         }
 
         // 畫面執行緒定時呼叫：保持在最上層；回傳 null＝正常，"restart"＝螢幕排列變了要重來，其他＝失敗原因
@@ -133,7 +242,7 @@ namespace EyeCare
         public readonly OverlayWindow Window;
         public volatile OverlayParams Params;
         public volatile string FailReason;
-        public volatile bool NeedRestart, Running;
+        public volatile bool NeedRestart, Running, Presented;
         public volatile int Heartbeat = Environment.TickCount;
         readonly Dx.OutputInfo info;
         volatile bool stop;
@@ -164,6 +273,7 @@ namespace EyeCare
             var r = new Renderer(info, Window.Handle);
             r.ShouldStop = () => stop;
             r.Beat = () => { Heartbeat = Environment.TickCount; };
+            var dpi = new DpiScope();   // 框選區塊的位置要用實際像素算
             try
             {
                 r.Init();
@@ -178,6 +288,7 @@ namespace EyeCare
                     {
                         r.Render(p);
                         last = p;
+                        Presented = true;
                     }
                 }
             }
@@ -190,6 +301,7 @@ namespace EyeCare
             {
                 Running = false;
                 r.Dispose();
+                dpi.Dispose();
             }
         }
     }
@@ -210,8 +322,12 @@ namespace EyeCare
         public bool HasImage;
         public Func<bool> ShouldStop = () => false;   // 等畫面的時候用：要不要放棄
         public Action Beat = () => { };                // 等畫面的時候用：告訴看門狗還活著
-        readonly float[] cbData = new float[52];
-        readonly IntPtr cbMem = Marshal.AllocHGlobal(52 * 4);
+        const int MaxRects = 32;   // 著色器裡的區塊陣列大小（框選的區塊被別的視窗切開後的塊數）
+        const int CbFloats = 20 + MaxRects * 4 + MaxRects;
+        readonly float[] cbData = new float[CbFloats];
+        readonly IntPtr cbMem = Marshal.AllocHGlobal(CbFloats * 4);
+        readonly List<Rectangle> visRects = new List<Rectangle>();
+        readonly List<bool> visColors = new List<bool>();
 
         // 每次都要呼叫的函式先取出來
         Dx.AcquireFn acquire;
@@ -303,7 +419,7 @@ namespace EyeCare
             Dx.Check(createSampler(device, ref smp, out sampPoint), "CreateSamplerState");
             smp.Filter = 0x15;   // MIN_MAG_MIP_LINEAR
             Dx.Check(createSampler(device, ref smp, out sampLinear), "CreateSamplerState");
-            var bd = new Dx.BUFFER_DESC { ByteWidth = 52 * 4, BindFlags = 0x4 /* CONSTANT_BUFFER */ };
+            var bd = new Dx.BUFFER_DESC { ByteWidth = CbFloats * 4, BindFlags = 0x4 /* CONSTANT_BUFFER */ };
             Dx.Check(Dx.Fn<Dx.CreateBufferFn>(device, 3)(device, ref bd, IntPtr.Zero, out cbuf), "CreateBuffer");
 
             acquire = Dx.Fn<Dx.AcquireFn>(dupl, 8);
@@ -378,7 +494,7 @@ namespace EyeCare
                         Math.Cos(ang) * r, Math.Sin(ang) * r);
                 }
             return @"
-cbuffer P : register(b0) { float4 fg; float4 bg; float4 sz; float4 q; float4 rr; float4 rects[8]; };
+cbuffer P : register(b0) { float4 fg; float4 bg; float4 sz; float4 q; float4 rr; float4 rects[" + MaxRects + @"]; float4 kinds[" + (MaxRects / 4) + @"]; };
 Texture2D tex : register(t0);
 Texture2D aux : register(t1);
 SamplerState pt : register(s0);
@@ -395,8 +511,10 @@ VO vs(uint id : SV_VertexID)
 }
 
 // 亮度：如果這個點是「已經上色過」的（落在 底色→字色 線上），倒算回原本的亮度
+// （只有全螢幕色彩效果還開著的時候要倒算：q.w）
 float lumOf(float3 c)
 {
+    if (q.w < 0.5) return dot(c, float3(0.299, 0.587, 0.114));
     float3 span = fg.rgb - bg.rgb;
     float3 d = c - bg.rgb;
     float t = dot(d, span) / max(dot(span, span), 0.0001);
@@ -423,21 +541,23 @@ float4 blur(VO i) : SV_Target
     return float4(s / 61, 0, 0, 1);
 }
 
-// 第 3 步：每個點照周圍亮度決定反轉多少，輸出灰階（之後由全螢幕色彩效果上色）
+// 第 3 步：每個點照周圍亮度決定反轉多少，上色（跟 Ubuntu 版一樣）
+// 框選的區塊（後面的優先）：恢復彩色＝原本的顏色，反轉＝一定反轉
 float4 fin(VO i) : SV_Target
 {
     float3 c = tex.SampleLevel(pt, i.uv, 0).rgb;
-    if (q.w > 0.5) return float4(c, 1);
-    float l = lumOf(c);
-    float inv = smoothstep(q.x, q.y, aux.SampleLevel(lin, i.uv, 0).r);
-    [unroll] for (int k = 0; k < 8; k++)
+    float kind = -1;
+    [unroll] for (int k = 0; k < " + MaxRects + @"; k++)
     {
         if (k < rr.x && i.uv.x >= rects[k].x && i.uv.y >= rects[k].y && i.uv.x < rects[k].z && i.uv.y < rects[k].w)
-            inv = 1;
+            kind = kinds[k / 4][k % 4];
     }
+    if (kind == 0) return float4(c, 1);
+    float l = lumOf(c);
+    float inv = kind > 0 ? 1 : smoothstep(q.x, q.y, aux.SampleLevel(lin, i.uv, 0).r);
     l = lerp(l, 1 - l, inv);
     l = saturate((l - 0.5) * q.z + 0.5);
-    return float4(l, l, l, 1);
+    return float4(lerp(bg.rgb, fg.rgb, l), 1);
 }
 ";
         }
@@ -481,17 +601,18 @@ float4 fin(VO i) : SV_Target
             var d = cbData;
             for (int i = 0; i < 3; i++) { d[i] = p.Fg[i]; d[4 + i] = p.Bg[i]; }
             d[8] = 1f / w; d[9] = 1f / h; d[10] = 1f / sw; d[11] = 1f / sh;
-            d[12] = p.Lo; d[13] = p.Hi; d[14] = p.Contrast; d[15] = p.Passthrough ? 1 : 0;
+            d[12] = p.Lo; d[13] = p.Hi; d[14] = p.Contrast; d[15] = p.Decode ? 1 : 0;
             int n = 0;
-            foreach (var r in p.InvertRects)
+            RegionGeometry.Visible(p.Regions, int.MaxValue, visRects, visColors);
+            for (int k = 0; k < visRects.Count && n < MaxRects; k++)
             {
-                if (n >= 8) break;
-                var rr = Rectangle.Intersect(r, info.Rect);
+                var rr = Rectangle.Intersect(visRects[k], info.Rect);
                 if (rr.Width <= 0 || rr.Height <= 0) continue;
                 d[20 + n * 4] = (rr.Left - info.Rect.Left) / (float)w;
                 d[21 + n * 4] = (rr.Top - info.Rect.Top) / (float)h;
                 d[22 + n * 4] = (rr.Right - info.Rect.Left) / (float)w;
                 d[23 + n * 4] = (rr.Bottom - info.Rect.Top) / (float)h;
+                d[20 + MaxRects * 4 + n] = visColors[k] ? 0 : 1;
                 n++;
             }
             d[16] = n;
@@ -505,20 +626,17 @@ float4 fin(VO i) : SV_Target
             psSetSamplers(context, 0, 2, new[] { sampPoint, sampLinear });
             psSetCB(context, 0, 1, new[] { cbuf });
 
-            if (!p.Passthrough)
-            {
-                // 1. 原畫面 → 小圖 1
-                Viewport(sw, sh);
-                omSetRT(context, 1, new[] { rtv1 }, IntPtr.Zero);
-                psSetShader(context, psDown, IntPtr.Zero, 0);
-                psSetSRV(context, 0, 1, new[] { srvDesk });
-                draw(context, 3, 0);
-                // 2. 小圖 1 → 小圖 2（周圍平均）
-                omSetRT(context, 1, new[] { rtv2 }, IntPtr.Zero);
-                psSetShader(context, psBlur, IntPtr.Zero, 0);
-                psSetSRV(context, 0, 2, new[] { srvDesk, srv1 });
-                draw(context, 3, 0);
-            }
+            // 1. 原畫面 → 小圖 1
+            Viewport(sw, sh);
+            omSetRT(context, 1, new[] { rtv1 }, IntPtr.Zero);
+            psSetShader(context, psDown, IntPtr.Zero, 0);
+            psSetSRV(context, 0, 1, new[] { srvDesk });
+            draw(context, 3, 0);
+            // 2. 小圖 1 → 小圖 2（周圍平均）
+            omSetRT(context, 1, new[] { rtv2 }, IntPtr.Zero);
+            psSetShader(context, psBlur, IntPtr.Zero, 0);
+            psSetSRV(context, 0, 2, new[] { srvDesk, srv1 });
+            draw(context, 3, 0);
             // 3. 輸出
             Viewport(w, h);
             omSetRT(context, 1, new[] { rtvBack }, IntPtr.Zero);

@@ -9,6 +9,7 @@
 //   - 顏色：內建綠色、琥珀色，另外可以用調色盤新增自訂顏色
 //   - Ctrl+Alt+E：快速開關
 //   - Ctrl+Alt+R：框一個方塊，滑鼠移進方塊時整個螢幕暫時恢復彩色（看照片用；幾乎不耗效能）
+//     「一塊一塊判斷」（顯示卡）模式下跟 Ubuntu 一樣：方塊裡直接是彩色，被別的視窗蓋住的部分照樣上色
 //     Ctrl+Alt+I：框一個方塊，方塊裡反轉成深底亮字（每秒重抓畫面 30 次，方塊越大越耗 CPU）
 //     方塊跟著視窗走，點一下已選的方塊就拿掉
 //
@@ -297,6 +298,7 @@ namespace EyeCare
         bool gpuBroken;                 // 這次執行中失敗過：先改用「整個螢幕一起換」
         volatile bool displayChanged;   // 螢幕排列、解析度變了：顯示卡模式要重來
         string gpuSig;
+        bool gpuDraws;                  // 顯示卡模式已經畫出畫面：上色也由它做，全螢幕色彩效果關掉
         int gpuTicks;
         readonly System.Windows.Forms.Timer gpuTimer = new System.Windows.Forms.Timer { Interval = 250 };
         readonly EventHandler displayHandler;
@@ -560,7 +562,7 @@ namespace EyeCare
             }
             using (new DpiScope())   // 用實際像素座標建立，縮放 125%、150% 時位置才對
             {
-                picker = new RegionPicker(colorKind);
+                picker = new RegionPicker(colorKind, gpu != null);
                 picker.FormClosed += delegate
                 {
                     var p = picker;
@@ -844,7 +846,7 @@ namespace EyeCare
         Tint CurrentTint()
         {
             int mode = Settings.Mode;
-            if (mode == 0 || colorHover) return null;   // 現在是原色：截到什麼就是什麼
+            if (mode == 0 || colorHover || gpuDraws) return null;   // 現在沒有全螢幕上色：截到什麼就是什麼
             if (mode >= Settings.Modes.Count) mode = 1;
             Color fgC = Settings.Modes[mode].Fg, bgC = Settings.Modes[mode].Bg;
             float k = Settings.Brightness / (Math.Max(fgC.R, Math.Max(fgC.G, fgC.B)) / 255f);
@@ -979,7 +981,8 @@ namespace EyeCare
                 return;
             }
             if (r != null) { GpuFailed(r, true); return; }
-            PushGpuParams(false);   // 框選反轉的區塊會跟著視窗移動
+            if (gpu.Ready != gpuDraws) { SetMatrix(); return; }   // 第一格畫好了：換手，由顯示卡上色
+            PushGpuParams(false);   // 有視窗關掉時，它的區塊會被拿掉
         }
 
         void PushGpuParams(bool force)
@@ -987,8 +990,8 @@ namespace EyeCare
             if (gpu == null) return;
             var p = MakeGpuParams();
             var sb = new StringBuilder();
-            sb.Append(p.Passthrough).Append(p.Contrast).Append(p.Fg[0]).Append(p.Fg[1]).Append(p.Fg[2]).Append(p.Bg[0]).Append(p.Bg[1]).Append(p.Bg[2]);
-            foreach (var r in p.InvertRects) sb.Append(r);
+            sb.Append(p.Decode).Append(p.Contrast).Append(p.Fg[0]).Append(p.Fg[1]).Append(p.Fg[2]).Append(p.Bg[0]).Append(p.Bg[1]).Append(p.Bg[2]);
+            foreach (var r in p.Regions) sb.Append(r);
             string sig = sb.ToString();
             if (!force && sig == gpuSig) return;   // 沒變就不要重畫
             gpuSig = sig;
@@ -1005,8 +1008,8 @@ namespace EyeCare
             p.Fg = new[] { fgC.R / 255f * k, fgC.G / 255f * k, fgC.B / 255f * k };
             p.Bg = new[] { bgC.R / 255f, bgC.G / 255f, bgC.B / 255f };
             p.Contrast = Settings.Contrast;
-            p.Passthrough = colorHover;
-            p.InvertRects = regions.InvertRects().ToArray();
+            p.Decode = !gpuDraws;
+            p.Regions = regions.Specs();
             return p;
         }
 
@@ -1016,11 +1019,14 @@ namespace EyeCare
             var t = new float[25];
             int mode = Settings.Mode;
             bool g = gpu != null;
-            // 顯示卡模式：反轉、對比由顯示卡做，這裡只上色；框選反轉的區塊也交給顯示卡（不用 RegionHost）
+            // 顯示卡模式：反轉、對比、上色、框選的區塊都由顯示卡做（不用 RegionHost）。
+            // 顯示卡還沒畫出第一格前，先照舊用全螢幕色彩效果上色，免得閃一下原色
+            gpuDraws = g && gpu.Ready;
             float v = g ? 0f : invert;
             regions.OutsideInverted = g || invert >= 0.5f;
+            regions.GpuMode = g;
             if (g) PushGpuParams(false);
-            if (mode == 0 || colorHover)
+            if (mode == 0 || gpuDraws || colorHover)
             {
                 for (int i = 0; i < 5; i++) t[i * 5 + i] = 1f;   // 原色
             }
@@ -1309,7 +1315,8 @@ namespace EyeCare
     }
 
     // ───────────────────────── 框選區塊（Ctrl+Alt+R 恢復彩色、Ctrl+Alt+I 反轉） ─────────────────────────
-    // 每個區塊是一個看不見、點得穿的小視窗，緊貼在目標視窗的正上方，跟著視窗走：
+    // 顯示卡模式：不用下面這些小視窗，區塊交給 GpuOverlay（RegionSpec）直接畫。
+    // 其他模式：每個區塊是一個看不見、點得穿的小視窗，緊貼在目標視窗的正上方，跟著視窗走：
     //   - 反轉：外面沒反轉時，每 1/30 秒把底下的畫面「反相」抓過來顯示，再被全螢幕色彩效果上色
     //           → 深底亮字。外面已經反轉時不用做事，視窗藏起來。
     //           抓畫面（BitBlt，不加 CAPTUREBLT）不會抓到分層視窗，所以不會抓到區塊視窗自己。
@@ -1355,6 +1362,11 @@ namespace EyeCare
                 ExStyle = 0x00080000 | 0x00000020 | 0x00000080 | 0x08000000, // LAYERED | TRANSPARENT | TOOLWINDOW | NOACTIVATE
                 Width = 1, Height = 1,
             });
+        }
+
+        public RegionSpec Spec()
+        {
+            return new RegionSpec { Target = Target, Dx = dx, Dy = dy, W = w, H = h, Color = ColorKind };
         }
 
         // 目標視窗看得到的時候，區塊目前在螢幕上的位置
@@ -1499,6 +1511,14 @@ namespace EyeCare
         // 全螢幕色彩效果目前是不是反轉的（反轉區塊只在外面沒反轉時才需要做事）
         public bool OutsideInverted;
 
+        // 顯示卡模式：區塊由顯示卡直接畫（恢復彩色就是彩色、反轉就是反轉，跟 Ubuntu 一樣），
+        // 這裡不用畫框、也不用「滑鼠移進去整個螢幕恢復彩色」
+        bool gpuMode;
+        public bool GpuMode
+        {
+            set { if (gpuMode != value) { gpuMode = value; Tick(); } }
+        }
+
         // r：實際像素的螢幕座標；方塊中心底下的視窗就是它跟著走的視窗
         public bool Add(Rectangle r, bool colorKind)
         {
@@ -1514,18 +1534,11 @@ namespace EyeCare
             return true;
         }
 
-        // 框選反轉的區塊目前在螢幕上的位置（顯示卡模式用）
-        public List<Rectangle> InvertRects()
+        // 所有區塊（顯示卡模式用：顯示卡那邊每一格畫面自己算位置）
+        public RegionSpec[] Specs()
         {
-            var res = new List<Rectangle>();
-            using (new DpiScope())
-            {
-                foreach (var r in list)
-                {
-                    Rectangle rect;
-                    if (!r.ColorKind && r.GetScreenRect(out rect)) res.Add(rect);
-                }
-            }
+            var res = new RegionSpec[list.Count];
+            for (int i = 0; i < list.Count; i++) res[i] = list[i].Spec();
             return res;
         }
 
@@ -1568,9 +1581,9 @@ namespace EyeCare
                         list.RemoveAt(i);
                     }
                 }
-                if (enabled) newHover = MouseInColorRegion();
+                if (enabled && !gpuMode) newHover = MouseInColorRegion();
                 foreach (var r in list)
-                    r.Update(enabled && (r.ColorKind || (!OutsideInverted && !newHover)));
+                    r.Update(enabled && !gpuMode && (r.ColorKind || (!OutsideInverted && !newHover)));
             }
             if (newHover != hover)
             {
@@ -1632,9 +1645,12 @@ namespace EyeCare
         Rectangle sel;
         readonly Font hintFont = new Font("Microsoft JhengHei UI", 16f);
 
-        public RegionPicker(bool colorKind)
+        readonly bool inPlace;   // 顯示卡模式：恢復彩色的區塊直接是彩色（不用滑鼠移進去）
+
+        public RegionPicker(bool colorKind, bool inPlace)
         {
             ColorKind = colorKind;
+            this.inPlace = inPlace;
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
             TopMost = true;
@@ -1684,7 +1700,8 @@ namespace EyeCare
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            string hint = (ColorKind ? "拉一個方塊：滑鼠移進方塊時恢復彩色" : "拉一個方塊：裡面反轉成深底亮字") +
+            string hint = (!ColorKind ? "拉一個方塊：裡面反轉成深底亮字"
+                           : inPlace ? "拉一個方塊：裡面恢復原本的彩色" : "拉一個方塊：滑鼠移進方塊時恢復彩色") +
                           "　　點一下已選的區塊：拿掉　　Esc：取消";
             var size = e.Graphics.MeasureString(hint, hintFont);
             var scr = Screen.PrimaryScreen.Bounds;
@@ -1742,6 +1759,7 @@ namespace EyeCare
         [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT p);
         [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr hWnd, int index);
         [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out int value, int size);
+        [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out RECT value, int size);
         [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
         [DllImport("user32.dll", EntryPoint = "UpdateLayeredWindow")]
         public static extern bool UpdateLayeredWindowAlpha(IntPtr hwnd, IntPtr hdcDst, ref POINT pos, ref SIZE size,
