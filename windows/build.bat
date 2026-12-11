@@ -13,7 +13,7 @@ if not exist "%CSC%" (
   pause
   exit /b 1
 )
-"%CSC%" /nologo /codepage:65001 /target:winexe /platform:anycpu /optimize+ /r:System.Windows.Forms.dll /r:System.Drawing.dll /out:EyeCare.exe EyeCare.cs
+"%CSC%" /nologo /codepage:65001 /target:winexe /platform:anycpu /optimize+ /r:System.Windows.Forms.dll /r:System.Drawing.dll /out:EyeCare.exe EyeCare.cs GpuOverlay.cs
 if errorlevel 1 (
   echo.
   echo [ERROR] Build failed.

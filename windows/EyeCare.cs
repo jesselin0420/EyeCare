@@ -63,7 +63,9 @@ namespace EyeCare
         public const int FirstCustom = 3;
         public static readonly List<ColorMode> Modes = new List<ColorMode>();
         public static readonly List<ColorMode> Custom = new List<ColorMode>();
-        public static readonly string[] InvertNames = { "自動（建議）", "全部反轉", "都不反轉" };
+        // 文字反轉：0 自動（整個螢幕一起換）、1 全部反轉、2 都不反轉、3 自動（一塊一塊判斷，用顯示卡）
+        public static readonly string[] InvertNames = { "自動：整個螢幕一起換（最省資源）", "全部反轉", "都不反轉", "自動：一塊一塊判斷（像 Ubuntu，用顯示卡）" };
+        public static readonly int[] InvertMenuOrder = { 3, 0, 1, 2 };
 
         public static float Brightness = 0.78f;  // 最亮的地方到幾成（預設 78%）
         public static readonly int[] BrightLevels = { 40, 50, 60, 70, 78, 85, 100 };
@@ -81,7 +83,7 @@ namespace EyeCare
 
         public static int Mode = 0;               // 0 關閉、1 綠色、2 琥珀色、3 以後自訂
         public static int LastMode = 1;           // Ctrl+Alt+E 打開時用的顏色
-        public static int InvertMode = 0;         // 0 自動、1 全部反轉、2 都不反轉
+        public static int InvertMode = 0;         // 見 InvertNames
 
         public static void Load()
         {
@@ -115,7 +117,7 @@ namespace EyeCare
             RebuildModes();
             if (Mode < 0 || Mode >= Modes.Count) Mode = 0;
             if (LastMode < 1 || LastMode >= Modes.Count) LastMode = 1;
-            if (InvertMode < 0 || InvertMode > 2) InvertMode = 0;
+            if (InvertMode < 0 || InvertMode > 3) InvertMode = 0;
             Brightness = Math.Max(0.3f, Math.Min(1f, Brightness));
             Contrast = Math.Max(0.5f, Math.Min(2f, Contrast));
             LightPercent = Math.Max(5, Math.Min(90, LightPercent));
@@ -290,6 +292,17 @@ namespace EyeCare
         }
         readonly Native.WinEventProc foregroundProc;
         IntPtr foregroundHook = IntPtr.Zero;
+        // 文字反轉「一塊一塊判斷」：用顯示卡（GpuOverlay.cs）
+        GpuOverlay gpu;
+        bool gpuBroken;                 // 這次執行中失敗過：先改用「整個螢幕一起換」
+        volatile bool displayChanged;   // 螢幕排列、解析度變了：顯示卡模式要重來
+        string gpuSig;
+        int gpuTicks;
+        readonly System.Windows.Forms.Timer gpuTimer = new System.Windows.Forms.Timer { Interval = 250 };
+        readonly EventHandler displayHandler;
+
+        // 實際用的反轉方式：顯示卡模式失敗過的話當成「整個螢幕一起換」
+        int InvMode { get { return Settings.InvertMode == 3 && gpuBroken ? 0 : Settings.InvertMode; } }
         readonly List<ToolStripItem> modeItems = new List<ToolStripItem>();
         ContextMenuStrip menu;
         Font bigFont;
@@ -303,6 +316,9 @@ namespace EyeCare
                 MessageBox.Show("無法啟動 Windows 的色彩效果功能（需要 Windows 8 以上）。", "EyeCare 護眼");
 
             BuildTray();
+            gpuTimer.Tick += delegate { GpuTick(); };
+            displayHandler = delegate { displayChanged = true; };
+            SystemEvents.DisplaySettingsChanged += displayHandler;
             hotkey = new HotkeyWindow(Toggle, PickRegion);
             regions.HoverChanged += delegate(bool h) { colorHover = h; SetMatrix(); };
 
@@ -336,7 +352,7 @@ namespace EyeCare
 
             var invMenu = new ToolStripMenuItem("文字反轉");
             invMenu.DropDown.Font = bigFont;
-            for (int i = 0; i < Settings.InvertNames.Length; i++)
+            foreach (int i in Settings.InvertMenuOrder)
             {
                 int idx = i;
                 var item = new ToolStripMenuItem("　" + Settings.InvertNames[i]);
@@ -344,6 +360,7 @@ namespace EyeCare
                 item.Click += delegate
                 {
                     Settings.InvertMode = idx;
+                    if (idx == 3) gpuBroken = false;   // 再選一次＝再試一次
                     Settings.Save();
                     lockedUntil = DateTime.MinValue;
                     flips.Clear();
@@ -574,10 +591,11 @@ namespace EyeCare
             bool modeChanged = appliedMode != Settings.Mode;
             appliedMode = Settings.Mode;
             pendingCount = 0;
-            if (Settings.InvertMode == 1) invertTarget = 1f;
-            else if (Settings.InvertMode == 2) invertTarget = 0f;
+            UpdateGpu();
+            if (InvMode == 1) invertTarget = 1f;
+            else if (InvMode == 2 || InvMode == 3) invertTarget = 0f;   // 3：反轉由顯示卡一塊一塊做
             else CheckBrightness(true);
-            if (modeChanged || Settings.InvertMode != 0) invert = invertTarget;   // 直接到位
+            if (modeChanged || InvMode != 0) invert = invertTarget;   // 直接到位
             else if (invert != invertTarget) fadeTimer.Start();                  // 慢慢換過去
             SetMatrix();
             regions.Enabled = Settings.Mode != 0 && magOk;
@@ -625,7 +643,8 @@ namespace EyeCare
         void CheckBrightness(bool immediate)
         {
             if (Settings.Mode == 0) return;
-            if (Settings.InvertMode != 0) { SetStatus("文字反轉不是「自動」"); return; }
+            if (InvMode == 3) { SetStatus("一塊一塊判斷中（用顯示卡）"); return; }
+            if (InvMode != 0) { SetStatus("文字反轉不是「自動」"); return; }
             if (inShell && !immediate)
             {
                 // 系統面板（例如收著眼睛圖示的「^」面板）在前面時，也順便顯示上一個程式視窗量到多少
@@ -704,7 +723,7 @@ namespace EyeCare
 
         void CheckShellPanel()
         {
-            if (Settings.Mode == 0 || Settings.InvertMode != 0)
+            if (Settings.Mode == 0 || InvMode != 0)
             {
                 inShell = false;
                 return;
@@ -910,12 +929,97 @@ namespace EyeCare
         }
 
         // 色彩矩陣：亮度 l（反轉時用 1-l）→ 背景色和文字色之間的顏色
+        // ── 文字反轉「一塊一塊判斷」（顯示卡） ──
+        void UpdateGpu()
+        {
+            bool want = magOk && Settings.Mode != 0 && Settings.InvertMode == 3 && !gpuBroken;
+            if (!want) { StopGpu(); return; }
+            if (gpu != null) return;
+            string err;
+            gpuSig = null;
+            gpu = GpuOverlay.TryStart(MakeGpuParams(), out err);
+            if (gpu == null) { GpuFailed(err, false); return; }
+            gpuTimer.Start();
+        }
+
+        void StopGpu()
+        {
+            gpuTimer.Stop();
+            if (gpu == null) return;
+            gpu.Dispose();
+            gpu = null;
+        }
+
+        // 顯示卡模式失敗：這次執行先改用「整個螢幕一起換」（再選一次「一塊一塊判斷」會再試）
+        void GpuFailed(string why, bool reapply)
+        {
+            StopGpu();
+            gpuBroken = true;
+            tray.ShowBalloonTip(6000, "EyeCare 護眼", "「一塊一塊判斷」沒辦法用：" + why + "\n先改用「整個螢幕一起換」", ToolTipIcon.Warning);
+            if (reapply) Apply();
+        }
+
+        void GpuTick()
+        {
+            if (gpu == null) return;
+            if (displayChanged)
+            {
+                displayChanged = false;
+                StopGpu();
+                UpdateGpu();
+                SetMatrix();
+                return;
+            }
+            string r = gpu.Check();
+            if (r == "restart")
+            {
+                StopGpu();
+                UpdateGpu();
+                SetMatrix();
+                return;
+            }
+            if (r != null) { GpuFailed(r, true); return; }
+            PushGpuParams(false);   // 框選反轉的區塊會跟著視窗移動
+        }
+
+        void PushGpuParams(bool force)
+        {
+            if (gpu == null) return;
+            var p = MakeGpuParams();
+            var sb = new StringBuilder();
+            sb.Append(p.Passthrough).Append(p.Contrast).Append(p.Fg[0]).Append(p.Fg[1]).Append(p.Fg[2]).Append(p.Bg[0]).Append(p.Bg[1]).Append(p.Bg[2]);
+            foreach (var r in p.InvertRects) sb.Append(r);
+            string sig = sb.ToString();
+            if (!force && sig == gpuSig) return;   // 沒變就不要重畫
+            gpuSig = sig;
+            gpu.SetParams(p);
+        }
+
+        OverlayParams MakeGpuParams()
+        {
+            var p = new OverlayParams();
+            int mode = Settings.Mode;
+            if (mode < 1 || mode >= Settings.Modes.Count) mode = 1;
+            Color fgC = Settings.Modes[mode].Fg, bgC = Settings.Modes[mode].Bg;
+            float k = Settings.Brightness / (Math.Max(fgC.R, Math.Max(fgC.G, fgC.B)) / 255f);
+            p.Fg = new[] { fgC.R / 255f * k, fgC.G / 255f * k, fgC.B / 255f * k };
+            p.Bg = new[] { bgC.R / 255f, bgC.G / 255f, bgC.B / 255f };
+            p.Contrast = Settings.Contrast;
+            p.Passthrough = colorHover;
+            p.InvertRects = regions.InvertRects().ToArray();
+            return p;
+        }
+
         void SetMatrix()
         {
             if (!magOk) return;
             var t = new float[25];
             int mode = Settings.Mode;
-            regions.OutsideInverted = invert >= 0.5f;
+            bool g = gpu != null;
+            // 顯示卡模式：反轉、對比由顯示卡做，這裡只上色；框選反轉的區塊也交給顯示卡（不用 RegionHost）
+            float v = g ? 0f : invert;
+            regions.OutsideInverted = g || invert >= 0.5f;
+            if (g) PushGpuParams(false);
             if (mode == 0 || colorHover)
             {
                 for (int i = 0; i < 5; i++) t[i * 5 + i] = 1f;   // 原色
@@ -929,12 +1033,12 @@ namespace EyeCare
                 float[] bg = { bgC.R / 255f, bgC.G / 255f, bgC.B / 255f };
                 float[] lum = { 0.299f, 0.587f, 0.114f };
                 // 亮度 l → 反轉 l' = l(1-2v)+v → 對比 (l'-0.5)·C+0.5 → 底色 + (字色-底色)·結果
-                float ct = Settings.Contrast;
+                float ct = g ? 1f : Settings.Contrast;
                 for (int c = 0; c < 3; c++)
                 {
                     float span = fg[c] - bg[c];
-                    for (int i = 0; i < 3; i++) t[i * 5 + c] = lum[i] * span * ct * (1f - 2f * invert);
-                    t[4 * 5 + c] = bg[c] + span * (ct * (invert - 0.5f) + 0.5f);
+                    for (int i = 0; i < 3; i++) t[i * 5 + c] = lum[i] * span * ct * (1f - 2f * v);
+                    t[4 * 5 + c] = bg[c] + span * (ct * (v - 0.5f) + 0.5f);
                 }
                 t[3 * 5 + 3] = 1f;
                 t[4 * 5 + 4] = 1f;
@@ -945,6 +1049,8 @@ namespace EyeCare
 
         protected override void ExitThreadCore()
         {
+            SystemEvents.DisplaySettingsChanged -= displayHandler;
+            StopGpu();
             checkTimer.Stop();
             fadeTimer.Stop();
             if (foregroundHook != IntPtr.Zero) Native.UnhookWinEvent(foregroundHook);
@@ -1406,6 +1512,21 @@ namespace EyeCare
             }
             Tick();
             return true;
+        }
+
+        // 框選反轉的區塊目前在螢幕上的位置（顯示卡模式用）
+        public List<Rectangle> InvertRects()
+        {
+            var res = new List<Rectangle>();
+            using (new DpiScope())
+            {
+                foreach (var r in list)
+                {
+                    Rectangle rect;
+                    if (!r.ColorKind && r.GetScreenRect(out rect)) res.Add(rect);
+                }
+            }
+            return res;
         }
 
         public bool RemoveAt(Point p)
