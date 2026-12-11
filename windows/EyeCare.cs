@@ -70,8 +70,14 @@ namespace EyeCare
         public static float Contrast = 1f;       // 對比：1＝原本；大於 1 亮的更亮、暗的更暗
         public static readonly int[] ContrastLevels = { 60, 80, 100, 120, 140, 170, 200 };
         // 自動判斷看的是「前景視窗裡淺色的面積佔幾成」
-        public const float InvertOn = 0.30f;      // 淺色面積超過 30% → 整個反轉
-        public const float InvertOff = 0.15f;     // 低於 15% 才換回不反轉（中間不動＝遲滯）
+        // 淺色面積超過幾 % → 整個反轉；低於它的一半才換回不反轉（中間不動＝遲滯）
+        public static int LightPercent = 30;
+        public static readonly int[] LightLevels = { 10, 20, 30, 40, 50, 60, 70 };
+        public static float InvertOn { get { return LightPercent / 100f; } }
+        public static float InvertOff { get { return LightPercent / 200f; } }
+        // 反應時間：判斷結果要連續幾秒都一樣才切換（太短的話捲動、跳出小視窗時會閃）
+        public static int ReactSeconds = 2;
+        public static readonly int[] ReactLevels = { 1, 2, 3, 5, 10 };
 
         public static int Mode = 0;               // 0 關閉、1 綠色、2 琥珀色、3 以後自訂
         public static int LastMode = 1;           // Ctrl+Alt+E 打開時用的顏色
@@ -101,6 +107,8 @@ namespace EyeCare
                     if (float.TryParse(Convert.ToString(k.GetValue("Contrast", "1")), System.Globalization.NumberStyles.Float,
                             System.Globalization.CultureInfo.InvariantCulture, out b))
                         Contrast = b;
+                    LightPercent = Convert.ToInt32(k.GetValue("LightPercent", 30));
+                    ReactSeconds = Convert.ToInt32(k.GetValue("ReactSeconds", 2));
                 }
             }
             catch { }
@@ -110,6 +118,8 @@ namespace EyeCare
             if (InvertMode < 0 || InvertMode > 2) InvertMode = 0;
             Brightness = Math.Max(0.3f, Math.Min(1f, Brightness));
             Contrast = Math.Max(0.5f, Math.Min(2f, Contrast));
+            LightPercent = Math.Max(5, Math.Min(90, LightPercent));
+            ReactSeconds = Math.Max(1, Math.Min(30, ReactSeconds));
         }
 
         public static void Save()
@@ -123,6 +133,8 @@ namespace EyeCare
                     k.SetValue("InvertMode", InvertMode, RegistryValueKind.DWord);
                     k.SetValue("Brightness", Brightness.ToString(System.Globalization.CultureInfo.InvariantCulture));
                     k.SetValue("Contrast", Contrast.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                    k.SetValue("LightPercent", LightPercent, RegistryValueKind.DWord);
+                    k.SetValue("ReactSeconds", ReactSeconds, RegistryValueKind.DWord);
                     var custom = new string[Custom.Count];
                     for (int i = 0; i < Custom.Count; i++) custom[i] = Custom[i].ToEntry();
                     k.SetValue("CustomColors", custom, RegistryValueKind.MultiString);
@@ -395,6 +407,53 @@ namespace EyeCare
             contrastMenu.Text = "對比：" + (int)Math.Round(Settings.Contrast * 100) + "%";
             menu.Items.Add(contrastMenu);
 
+            // 自動反轉的判斷：淺色面積多少才反轉、要持續多久才切換
+            var lightMenu = new ToolStripMenuItem();
+            lightMenu.DropDown.Font = bigFont;
+            foreach (int level in Settings.LightLevels)
+            {
+                int lv = level;
+                var item = new ToolStripMenuItem("　" + lv + "% 以上" + (lv == 30 ? "（預設）" : lv <= 20 ? "（比較容易反轉）" : lv >= 50 ? "（白色要很多才反轉）" : ""));
+                item.Tag = lv;
+                item.Click += delegate
+                {
+                    Settings.LightPercent = lv;
+                    Settings.Save();
+                    pendingCount = 0;
+                    lightMenu.Text = "自動反轉：淺色面積 " + lv + "% 以上";
+                };
+                lightMenu.DropDownItems.Add(item);
+            }
+            lightMenu.DropDownOpening += delegate
+            {
+                foreach (ToolStripMenuItem it in lightMenu.DropDownItems) it.Checked = (int)it.Tag == Settings.LightPercent;
+            };
+            lightMenu.Text = "自動反轉：淺色面積 " + Settings.LightPercent + "% 以上";
+            menu.Items.Add(lightMenu);
+
+            var reactMenu = new ToolStripMenuItem();
+            reactMenu.DropDown.Font = bigFont;
+            foreach (int level in Settings.ReactLevels)
+            {
+                int lv = level;
+                var item = new ToolStripMenuItem("　" + lv + " 秒" + (lv == 2 ? "（預設）" : lv == 1 ? "（最快，可能比較常閃）" : ""));
+                item.Tag = lv;
+                item.Click += delegate
+                {
+                    Settings.ReactSeconds = lv;
+                    Settings.Save();
+                    pendingCount = 0;
+                    reactMenu.Text = "自動反轉：反應時間 " + lv + " 秒";
+                };
+                reactMenu.DropDownItems.Add(item);
+            }
+            reactMenu.DropDownOpening += delegate
+            {
+                foreach (ToolStripMenuItem it in reactMenu.DropDownItems) it.Checked = (int)it.Tag == Settings.ReactSeconds;
+            };
+            reactMenu.Text = "自動反轉：反應時間 " + Settings.ReactSeconds + " 秒";
+            menu.Items.Add(reactMenu);
+
             var colorItem = new ToolStripMenuItem("框選恢復彩色…　Ctrl+Alt+R");
             colorItem.Click += delegate { PickRegion(true); };
             menu.Items.Add(colorItem);
@@ -592,7 +651,7 @@ namespace EyeCare
             if (want == invertTarget) { pendingCount = 0; return; }
             // 要連續兩次都是新的結果才切換（避免捲動、跳出小視窗時閃一下）
             if (want != pendingTarget) { pendingTarget = want; pendingCount = 0; }
-            if (++pendingCount < 2) return;
+            if (++pendingCount < Settings.ReactSeconds) return;
             pendingCount = 0;
             invertTarget = want;
 
