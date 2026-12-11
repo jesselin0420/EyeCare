@@ -1,5 +1,11 @@
 @echo off
 cd /d "%~dp0"
+tasklist /fi "imagename eq EyeCare.exe" 2>nul | find /i "EyeCare.exe" >nul
+if not errorlevel 1 (
+  echo [ERROR] EyeCare.exe is still running. Right-click the eye icon, choose Exit, then run build.bat again.
+  pause
+  exit /b 1
+)
 set CSC=%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe
 if not exist "%CSC%" set CSC=%WINDIR%\Microsoft.NET\Framework\v4.0.30319\csc.exe
 if not exist "%CSC%" (

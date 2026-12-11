@@ -16,6 +16,11 @@
       <default>0.78</default>
       <summary>亮度：最亮的地方到幾成（0.3～1.0，預設 0.78）</summary>
     </key>
+    <key name="contrast" type="d">
+      <range min="0.5" max="2.0"/>
+      <default>1.0</default>
+      <summary>對比：1＝原本；大於 1 亮的更亮、暗的更暗，小於 1 比較柔和</summary>
+    </key>
     <key name="invert-mode" type="u">
       <range min="0" max="2"/>
       <default>0</default>

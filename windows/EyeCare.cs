@@ -2,10 +2,10 @@
 //
 // 整個螢幕變成深色底、柔和的單色字（綠色或琥珀色），像早期的單色螢幕。
 //   - 用 Windows 內建「色彩濾鏡」同一套機制（Magnification API 的全螢幕色彩效果），幾乎不耗效能
-//   - 文字反轉「自動」：看目前使用中的視窗，偏亮（白底文件、網頁）→ 反轉成深底亮字；
+//   - 文字反轉「自動」：看目前使用中的視窗，淺色面積超過三成（白底文件、網頁）→ 反轉成深底亮字；
 //     偏暗或中間（深色程式、影片、照片）→ 不反轉，亮度直接對應到顏色深淺
 //     （Windows 的全螢幕色彩效果只能整個畫面一起換；個別區塊要反過來用 Ctrl+Alt+R）
-//   - 亮度可調（預設最亮只到 78%）；判斷有遲滯、要連續兩次一樣才切換、慢慢換過去，不會一直閃
+//   - 亮度、對比可調（亮度預設最亮只到 78%，對比預設 100%＝原本）；判斷有遲滯、要連續兩次一樣才切換、慢慢換過去，不會一直閃
 //   - 顏色：內建綠色、琥珀色，另外可以用調色盤新增自訂顏色
 //   - Ctrl+Alt+E：快速開關
 //   - Ctrl+Alt+R：框一個方塊，滑鼠移進方塊時整個螢幕暫時恢復彩色（看照片用；幾乎不耗效能）
@@ -67,8 +67,11 @@ namespace EyeCare
 
         public static float Brightness = 0.78f;  // 最亮的地方到幾成（預設 78%）
         public static readonly int[] BrightLevels = { 40, 50, 60, 70, 78, 85, 100 };
-        public const float InvertOn = 0.58f;      // 平均亮度高於這個 → 反轉
-        public const float InvertOff = 0.42f;     // 低於這個才換回不反轉（中間不動＝遲滯）
+        public static float Contrast = 1f;       // 對比：1＝原本；大於 1 亮的更亮、暗的更暗
+        public static readonly int[] ContrastLevels = { 60, 80, 100, 120, 140, 170, 200 };
+        // 自動判斷看的是「前景視窗裡淺色的面積佔幾成」
+        public const float InvertOn = 0.30f;      // 淺色面積超過 30% → 整個反轉
+        public const float InvertOff = 0.15f;     // 低於 15% 才換回不反轉（中間不動＝遲滯）
 
         public static int Mode = 0;               // 0 關閉、1 綠色、2 琥珀色、3 以後自訂
         public static int LastMode = 1;           // Ctrl+Alt+E 打開時用的顏色
@@ -95,6 +98,9 @@ namespace EyeCare
                     if (float.TryParse(Convert.ToString(k.GetValue("Brightness", "0.78")), System.Globalization.NumberStyles.Float,
                             System.Globalization.CultureInfo.InvariantCulture, out b))
                         Brightness = b;
+                    if (float.TryParse(Convert.ToString(k.GetValue("Contrast", "1")), System.Globalization.NumberStyles.Float,
+                            System.Globalization.CultureInfo.InvariantCulture, out b))
+                        Contrast = b;
                 }
             }
             catch { }
@@ -103,6 +109,7 @@ namespace EyeCare
             if (LastMode < 1 || LastMode >= Modes.Count) LastMode = 1;
             if (InvertMode < 0 || InvertMode > 2) InvertMode = 0;
             Brightness = Math.Max(0.3f, Math.Min(1f, Brightness));
+            Contrast = Math.Max(0.5f, Math.Min(2f, Contrast));
         }
 
         public static void Save()
@@ -115,6 +122,7 @@ namespace EyeCare
                     k.SetValue("LastMode", LastMode, RegistryValueKind.DWord);
                     k.SetValue("InvertMode", InvertMode, RegistryValueKind.DWord);
                     k.SetValue("Brightness", Brightness.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                    k.SetValue("Contrast", Contrast.ToString(System.Globalization.CultureInfo.InvariantCulture));
                     var custom = new string[Custom.Count];
                     for (int i = 0; i < Custom.Count; i++) custom[i] = Custom[i].ToEntry();
                     k.SetValue("CustomColors", custom, RegistryValueKind.MultiString);
@@ -257,6 +265,19 @@ namespace EyeCare
         int pendingCount;
         // 上一個量過的「真正在用的」視窗（打開選單時用它，不量選單本身）
         IntPtr lastWindow = IntPtr.Zero;
+        // 系統面板（通知中心、行事曆、開始、快速設定）打開中：照 Windows 的淺色／深色模式決定，關掉再換回原本
+        bool inShell;
+        float beforeShell;
+        // 自動判斷現在看到什麼（滑鼠移到眼睛圖示上就看得到，方便確認有沒有在判斷）
+        string autoStatus;
+        string lastStatus;
+        void SetStatus(string st)
+        {
+            autoStatus = st;
+            if (st != lastStatus) { lastStatus = st; UpdateTray(); }
+        }
+        readonly Native.WinEventProc foregroundProc;
+        IntPtr foregroundHook = IntPtr.Zero;
         readonly List<ToolStripItem> modeItems = new List<ToolStripItem>();
         ContextMenuStrip menu;
         Font bigFont;
@@ -274,10 +295,14 @@ namespace EyeCare
             regions.HoverChanged += delegate(bool h) { colorHover = h; SetMatrix(); };
 
             checkTimer.Interval = 1000;
-            checkTimer.Tick += delegate { CheckBrightness(false); };
+            checkTimer.Tick += delegate { CheckShellPanel(); CheckBrightness(false); };
             checkTimer.Start();
             fadeTimer.Interval = 30;
             fadeTimer.Tick += delegate { FadeStep(); };
+            // 使用中的視窗一換就馬上看是不是系統面板（不用等每秒一次的檢查）
+            foregroundProc = delegate { CheckShellPanel(); };
+            foregroundHook = Native.SetWinEventHook(Native.EVENT_SYSTEM_FOREGROUND, Native.EVENT_SYSTEM_FOREGROUND,
+                IntPtr.Zero, foregroundProc, 0, 0, Native.WINEVENT_OUTOFCONTEXT);
 
             Apply();
             if (hotkey.Ok)
@@ -345,6 +370,30 @@ namespace EyeCare
             };
             brightMenu.Text = "亮度：" + (int)Math.Round(Settings.Brightness * 100) + "%";
             menu.Items.Add(brightMenu);
+
+            var contrastMenu = new ToolStripMenuItem("對比");
+            contrastMenu.DropDown.Font = bigFont;
+            foreach (int level in Settings.ContrastLevels)
+            {
+                int lv = level;
+                var item = new ToolStripMenuItem("　" + lv + "%" + (lv == 100 ? "（原本）" : ""));
+                item.Tag = lv;
+                item.Click += delegate
+                {
+                    Settings.Contrast = lv / 100f;
+                    Settings.Save();
+                    SetMatrix();
+                    contrastMenu.Text = "對比：" + lv + "%";
+                };
+                contrastMenu.DropDownItems.Add(item);
+            }
+            contrastMenu.DropDownOpening += delegate
+            {
+                foreach (ToolStripMenuItem it in contrastMenu.DropDownItems)
+                    it.Checked = Math.Abs((int)it.Tag / 100f - Settings.Contrast) < 0.005f;
+            };
+            contrastMenu.Text = "對比：" + (int)Math.Round(Settings.Contrast * 100) + "%";
+            menu.Items.Add(contrastMenu);
 
             var colorItem = new ToolStripMenuItem("框選恢復彩色…　Ctrl+Alt+R");
             colorItem.Click += delegate { PickRegion(true); };
@@ -480,6 +529,7 @@ namespace EyeCare
         {
             int m = Settings.Mode;
             string text = "EyeCare 護眼：" + Settings.ModeName(m) + "（Ctrl+Alt+E 開關）";
+            if (m != 0 && autoStatus != null) text = "EyeCare：" + Settings.ModeName(m) + "\n" + autoStatus;
             tray.Text = text.Length > 63 ? text.Substring(0, 63) : text;
             var old = currentIcon;
             currentIcon = MakeIcon(m == 0 || m >= Settings.Modes.Count ? Color.Gray : Settings.Modes[m].Fg);
@@ -515,14 +565,25 @@ namespace EyeCare
         // ── 自動判斷：看使用中的視窗亮不亮 ──
         void CheckBrightness(bool immediate)
         {
-            if (Settings.Mode == 0 || Settings.InvertMode != 0) return;
-            if (!immediate && DateTime.Now < lockedUntil) return;
+            if (Settings.Mode == 0) return;
+            if (Settings.InvertMode != 0) { SetStatus("文字反轉不是「自動」"); return; }
+            if (inShell && !immediate)
+            {
+                // 系統面板（例如收著眼睛圖示的「^」面板）在前面時，也順便顯示上一個程式視窗量到多少
+                float? pb = ForegroundBrightness();
+                SetStatus("系統面板中；上一個視窗" + (pb == null ? "量不到（" + measuredClass + "）"
+                    : "淺色 " + (int)Math.Round(pb.Value * 100) + "%（" + measuredClass + "）"));
+                return;
+            }
+            if (!immediate && DateTime.Now < lockedUntil) { SetStatus("切換太頻繁，暫停 1 分鐘"); return; }
             float? b = ForegroundBrightness();
-            if (b == null) return;
+            if (b == null) { SetStatus("量不到使用中的視窗（" + measuredClass + "）"); return; }
+            SetStatus("淺色面積 " + (int)Math.Round(b.Value * 100) + "%（" + measuredClass + "）" +
+                (invertTarget >= 0.5f ? " 反轉" : " 不反轉"));
             if (immediate)
             {
                 // 剛打開或剛切回「自動」：不用遲滯，直接看偏亮還是偏暗
-                invertTarget = b > 0.5f ? 1f : 0f;
+                invertTarget = b > (Settings.InvertOn + Settings.InvertOff) / 2 ? 1f : 0f;
                 return;
             }
             float want = invertTarget;
@@ -555,6 +616,72 @@ namespace EyeCare
             "XamlExplorerHostIslandWindow", "SysShadow", "DropDown",
         };
 
+        // 系統面板：通知中心、行事曆、開始功能表、搜尋、快速設定、工作列溢位區
+        // 這些的顏色跟著 Windows 的「淺色／深色模式」，而且是半透明的，截圖量亮度不準 → 直接看設定
+        static readonly HashSet<string> ShellPanelClasses = new HashSet<string> {
+            "Windows.UI.Core.CoreWindow", "ControlCenterWindow", "TopLevelWindowForOverflowXamlIsland",
+            "NotifyIconOverflowWindow", "XamlExplorerHostIslandWindow",
+        };
+
+        static bool ShellUsesLightTheme()
+        {
+            try
+            {
+                using (var k = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"))
+                    return k != null && Convert.ToInt32(k.GetValue("SystemUsesLightTheme", 0)) != 0;
+            }
+            catch { return false; }
+        }
+
+        string shellClass = "";
+
+        // 被系統藏起來（cloaked）的視窗：看起來是前景，其實畫面上看不到
+        static bool IsCloaked(IntPtr hwnd)
+        {
+            int cloaked = 0;
+            try { return Native.DwmGetWindowAttribute(hwnd, 14 /* DWMWA_CLOAKED */, out cloaked, 4) == 0 && cloaked != 0; }
+            catch { return false; }
+        }
+
+        void CheckShellPanel()
+        {
+            if (Settings.Mode == 0 || Settings.InvertMode != 0)
+            {
+                inShell = false;
+                return;
+            }
+            IntPtr hwnd = Native.GetForegroundWindow();
+            var cls = new StringBuilder(64);
+            if (hwnd != IntPtr.Zero) Native.GetClassName(hwnd, cls, cls.Capacity);
+            // 只有系統介面是淺色、而且面板真的看得到時才接手；系統介面是深色的話面板本來就暗，
+            // 照常量使用中的視窗就好（不然會一直以為前景是面板，檔案總管等程式就不會被量到）
+            bool shell = ShellPanelClasses.Contains(cls.ToString()) && Native.IsWindowVisible(hwnd) &&
+                !IsCloaked(hwnd) && ShellUsesLightTheme();
+            shellClass = cls.ToString();
+            if (shell)
+            {
+                if (!inShell) { inShell = true; beforeShell = invertTarget; }
+                float want = 1f;
+                if (want != invertTarget || invert != want)
+                {
+                    // 面板一跳出來就到位，不要先亮一下
+                    invertTarget = want;
+                    invert = want;
+                    fadeTimer.Stop();
+                    SetMatrix();
+                }
+                pendingCount = 0;
+            }
+            else if (inShell)
+            {
+                // 面板關掉：換回原本的狀態，之後照常每秒判斷
+                inShell = false;
+                pendingCount = 0;
+                invertTarget = beforeShell;
+                if (invert != invertTarget) fadeTimer.Start();
+            }
+        }
+
         // 目前使用中的視窗；如果是選單、EyeCare 自己的視窗等，就用上一個量過的視窗
         IntPtr ActiveWindow()
         {
@@ -579,9 +706,23 @@ namespace EyeCare
             return IntPtr.Zero;
         }
 
+        // 量亮度要用實際像素座標：程式本身沒有宣告支援高 DPI，縮放 125%、150% 時
+        // 視窗位置會拿到縮小過的座標、截圖卻是實際像素 → 量到別的地方去
         float? ForegroundBrightness()
         {
+            using (new DpiScope())
+                return MeasureForeground();
+        }
+
+        string measuredClass = "";
+
+        float? MeasureForeground()
+        {
             IntPtr hwnd = ActiveWindow();
+            var cn = new StringBuilder(64);
+            if (hwnd != IntPtr.Zero) Native.GetClassName(hwnd, cn, cn.Capacity);
+            measuredClass = cn.Length > 0 ? cn.ToString() : "無";
+            if (measuredClass.Length > 16) measuredClass = measuredClass.Substring(0, 16);
             if (hwnd == IntPtr.Zero || Native.IsIconic(hwnd)) return null;
             Native.RECT r;
             if (!Native.GetWindowRect(hwnd, out r)) return null;
@@ -589,49 +730,99 @@ namespace EyeCare
             rect.Intersect(SystemInformation.VirtualScreen);
             if (rect.Width < 32 || rect.Height < 32) return null;
 
-            // 視窗裡 3×3 個小方塊的平均亮度
-            const int box = 48;
-            double sum = 0;
-            int n = 0;
-            using (var bmp = new Bitmap(box, box, PixelFormat.Format32bppRgb))
-            using (var g = Graphics.FromImage(bmp))
+            // 整個視窗截一張，切成小格（大約 40 像素一格），算「淺色的格子」佔多少面積
+            // 白底文件、網頁、檔案總管 → 大部分格子是淺的；深色程式裡就算有一小塊白的也不會算進來
+            using (var bmp = new Bitmap(rect.Width, rect.Height, PixelFormat.Format32bppRgb))
             {
-                for (int i = 0; i < 3; i++)
-                    for (int j = 0; j < 3; j++)
-                    {
-                        int bw = Math.Min(box, rect.Width), bh = Math.Min(box, rect.Height);
-                        int x = rect.Left + (int)((rect.Width - bw) * (i + 0.5) / 3);
-                        int y = rect.Top + (int)((rect.Height - bh) * (j + 0.5) / 3);
-                        try { g.CopyFromScreen(x, y, 0, 0, new Size(bw, bh), CopyPixelOperation.SourceCopy); }
-                        catch { continue; }
-                        double s; int c;
-                        Average(bmp, bw, bh, out s, out c);
-                        sum += s;
-                        n += c;
-                    }
+                using (var g = Graphics.FromImage(bmp))
+                {
+                    try { g.CopyFromScreen(rect.Left, rect.Top, 0, 0, rect.Size, CopyPixelOperation.SourceCopy); }
+                    catch { return null; }
+                }
+                return LightFraction(bmp, CurrentTint());
             }
-            return n > 0 ? (float?)(sum / n / 255.0) : null;
         }
 
-        static void Average(Bitmap bmp, int w, int h, out double sum, out int count)
+        // 截圖拿到的可能是「已經上色」的畫面（有些電腦會截到 Windows 色彩效果之後的結果）：
+        // 這時每個點都落在「底色 → 字色」這條線上，用目前的色彩矩陣倒算回原本的亮度
+        class Tint { public float[] Fg, Bg; public float Contrast, Invert; }
+
+        Tint CurrentTint()
         {
-            sum = 0;
-            count = 0;
-            BitmapData data = bmp.LockBits(new Rectangle(0, 0, bmp.Width, bmp.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
+            int mode = Settings.Mode;
+            if (mode == 0 || colorHover) return null;   // 現在是原色：截到什麼就是什麼
+            if (mode >= Settings.Modes.Count) mode = 1;
+            Color fgC = Settings.Modes[mode].Fg, bgC = Settings.Modes[mode].Bg;
+            float k = Settings.Brightness / (Math.Max(fgC.R, Math.Max(fgC.G, fgC.B)) / 255f);
+            return new Tint {
+                Fg = new[] { fgC.R / 255f * k, fgC.G / 255f * k, fgC.B / 255f * k },
+                Bg = new[] { bgC.R / 255f, bgC.G / 255f, bgC.B / 255f },
+                Contrast = Settings.Contrast,
+                Invert = invert,
+            };
+        }
+
+        const int CellSize = 40;            // 一格多大（像素）
+        const double LightCell = 0.62;      // 一格的平均亮度高於這個 → 算淺色
+
+        static float? LightFraction(Bitmap bmp, Tint tint)
+        {
+            // 反轉正在慢慢換的途中，倒算不準 → 這次不量
+            if (tint != null && tint.Invert > 0.05f && tint.Invert < 0.95f) return null;
+            double sx = 0, sy = 0, sz = 0, span2 = 0;
+            if (tint != null)
+            {
+                sx = tint.Fg[0] - tint.Bg[0]; sy = tint.Fg[1] - tint.Bg[1]; sz = tint.Fg[2] - tint.Bg[2];
+                span2 = sx * sx + sy * sy + sz * sz;
+                if (span2 < 0.01) tint = null;
+            }
+            int w = bmp.Width, h = bmp.Height;
+            int cols = Math.Max(1, w / CellSize), rows = Math.Max(1, h / CellSize);
+            var sum = new double[cols * rows];
+            var cnt = new int[cols * rows];
+            BitmapData data = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
             try
             {
                 int stride = Math.Abs(data.Stride);
-                var buf = new byte[stride * bmp.Height];
+                var buf = new byte[stride * h];
                 Marshal.Copy(data.Scan0, buf, 0, buf.Length);
-                for (int y = 0; y < h; y += 2)
-                    for (int x = 0; x < w; x += 2)
+                // 每 4 個像素取 1 個就夠準，也省 CPU
+                for (int y = 0; y < h; y += 4)
+                {
+                    int row = Math.Min(rows - 1, y / CellSize);
+                    for (int x = 0; x < w; x += 4)
                     {
                         int i = y * stride + x * 4;   // BGRA
-                        sum += 0.114 * buf[i] + 0.587 * buf[i + 1] + 0.299 * buf[i + 2];
-                        count++;
+                        int k = row * cols + Math.Min(cols - 1, x / CellSize);
+                        double b = buf[i] / 255.0, g = buf[i + 1] / 255.0, r = buf[i + 2] / 255.0;
+                        double l = 0.299 * r + 0.587 * g + 0.114 * b;
+                        if (tint != null)
+                        {
+                            // 這個點在「底色 → 字色」線上的位置 t，和離線多遠
+                            double dr = r - tint.Bg[0], dg = g - tint.Bg[1], db = b - tint.Bg[2];
+                            double t = (dr * sx + dg * sy + db * sz) / span2;
+                            double ex = dr - t * sx, ey = dg - t * sy, ez = db - t * sz;
+                            if (ex * ex + ey * ey + ez * ez < 0.004)   // 在線上 → 是上色後的點，倒算回去
+                            {
+                                double lp = (Math.Max(0, Math.Min(1, t)) - 0.5) / tint.Contrast + 0.5;   // 拿掉對比
+                                l = tint.Invert >= 0.5f ? 1 - lp : lp;                                // 拿掉反轉
+                                l = Math.Max(0, Math.Min(1, l));
+                            }
+                        }
+                        sum[k] += l * 255.0;
+                        cnt[k]++;
                     }
+                }
             }
             finally { bmp.UnlockBits(data); }
+            int light = 0, total = 0;
+            for (int k = 0; k < sum.Length; k++)
+            {
+                if (cnt[k] == 0) continue;
+                total++;
+                if (sum[k] / cnt[k] / 255.0 > LightCell) light++;
+            }
+            return total > 0 ? (float?)((float)light / total) : null;
         }
 
         void FadeStep()
@@ -662,11 +853,13 @@ namespace EyeCare
                 float[] fg = { fgC.R / 255f * k, fgC.G / 255f * k, fgC.B / 255f * k };
                 float[] bg = { bgC.R / 255f, bgC.G / 255f, bgC.B / 255f };
                 float[] lum = { 0.299f, 0.587f, 0.114f };
+                // 亮度 l → 反轉 l' = l(1-2v)+v → 對比 (l'-0.5)·C+0.5 → 底色 + (字色-底色)·結果
+                float ct = Settings.Contrast;
                 for (int c = 0; c < 3; c++)
                 {
                     float span = fg[c] - bg[c];
-                    for (int i = 0; i < 3; i++) t[i * 5 + c] = lum[i] * span * (1f - 2f * invert);
-                    t[4 * 5 + c] = bg[c] + span * invert;
+                    for (int i = 0; i < 3; i++) t[i * 5 + c] = lum[i] * span * ct * (1f - 2f * invert);
+                    t[4 * 5 + c] = bg[c] + span * (ct * (invert - 0.5f) + 0.5f);
                 }
                 t[3 * 5 + 3] = 1f;
                 t[4 * 5 + 4] = 1f;
@@ -679,6 +872,7 @@ namespace EyeCare
         {
             checkTimer.Stop();
             fadeTimer.Stop();
+            if (foregroundHook != IntPtr.Zero) Native.UnhookWinEvent(foregroundHook);
             hotkey.Dispose();
             if (picker != null) picker.Close();
             regions.Dispose();
@@ -1382,6 +1576,16 @@ namespace EyeCare
 
         [DllImport("user32.dll")]
         public static extern IntPtr GetForegroundWindow();
+
+        public const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
+        public const uint WINEVENT_OUTOFCONTEXT = 0x0000;
+        public delegate void WinEventProc(IntPtr hook, uint ev, IntPtr hwnd, int idObject, int idChild, uint thread, uint time);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr SetWinEventHook(uint evMin, uint evMax, IntPtr hmod, WinEventProc proc, uint pid, uint tid, uint flags);
+
+        [DllImport("user32.dll")]
+        public static extern bool UnhookWinEvent(IntPtr hook);
 
         [DllImport("user32.dll")]
         public static extern bool IsIconic(IntPtr hWnd);
