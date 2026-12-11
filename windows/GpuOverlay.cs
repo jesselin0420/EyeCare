@@ -38,10 +38,11 @@ namespace EyeCare
         public IntPtr Target;
         public int Dx, Dy, W, H;
         public bool Color;   // true＝恢復彩色，false＝反轉
+        public int Dpi = 96; // 框選當時目標視窗的 DPI：視窗拖到縮放比例不同的螢幕時，框跟著等比例縮放
 
         public override string ToString()
         {
-            return Target + ":" + Dx + "," + Dy + "," + W + "," + H + (Color ? "c" : "i");
+            return Target + ":" + Dx + "," + Dy + "," + W + "," + H + "@" + Dpi + (Color ? "c" : "i");
         }
     }
 
@@ -75,16 +76,50 @@ namespace EyeCare
             }
         }
 
-        static bool TargetArea(RegionSpec r, out Rectangle area)
+        // 區塊現在在螢幕上的位置（實際像素，呼叫的人要在 DpiScope 裡）
+        public static bool TargetArea(RegionSpec r, out Rectangle area)
         {
             area = Rectangle.Empty;
             Native.RECT wr;
             if (!Native.IsWindow(r.Target) || !Native.IsWindowVisible(r.Target) || Native.IsIconic(r.Target) ||
                 Cloaked(r.Target) || !Native.GetWindowRect(r.Target, out wr))
                 return false;
-            int x = wr.Left + r.Dx, y = wr.Top + r.Dy;
-            area = Rectangle.FromLTRB(x, y, Math.Min(x + r.W, wr.Right), Math.Min(y + r.H, wr.Bottom));
+            int dx = r.Dx, dy = r.Dy, w = r.W, h = r.H;
+            int dpi = WindowDpi(r.Target);
+            if (dpi != r.Dpi && r.Dpi > 0)
+            {
+                double k = dpi / (double)r.Dpi;
+                dx = (int)Math.Round(dx * k); dy = (int)Math.Round(dy * k);
+                w = (int)Math.Round(w * k); h = (int)Math.Round(h * k);
+            }
+            int x = wr.Left + dx, y = wr.Top + dy;
+            area = Rectangle.FromLTRB(x, y, Math.Min(x + w, wr.Right), Math.Min(y + h, wr.Bottom));
             return area.Width > 0 && area.Height > 0;
+        }
+
+        // 視窗內容目前用的縮放（96＝100%）。
+        // 支援各螢幕 DPI 的程式：看它自己現在的 DPI（換螢幕時它自己重排、改大小，跟這個值同時變）；
+        // 其他程式由系統整張放大縮小，看它所在螢幕的 DPI。
+        public static int WindowDpi(IntPtr h)
+        {
+            try
+            {
+                if (Native.GetAwarenessFromDpiAwarenessContext(Native.GetWindowDpiAwarenessContext(h)) == 2 /* PER_MONITOR */)
+                {
+                    int d = Native.GetDpiForWindow(h);
+                    if (d > 0) return d;
+                }
+            }
+            catch (EntryPointNotFoundException) { }
+            try
+            {
+                uint x, y;
+                if (Native.GetDpiForMonitor(Native.MonitorFromWindow(h, 2 /* NEAREST */), 0 /* EFFECTIVE */, out x, out y) == 0 && x > 0)
+                    return (int)x;
+            }
+            catch (DllNotFoundException) { }
+            catch (EntryPointNotFoundException) { }
+            return 96;
         }
 
         // 這個視窗會不會蓋住底下的東西；cover 是它看得到的框（不含 Windows 10/11 看不見的拉伸邊）
@@ -258,7 +293,7 @@ namespace EyeCare
         public void Start()
         {
             Running = true;
-            thread = new Thread(Run) { IsBackground = true, Name = "EyeCare GPU " + info.Rect };
+            thread = new Thread(Run) { IsBackground = true, Name = "EyeCare GPU " + info.Rect, Priority = ThreadPriority.AboveNormal };
             thread.Start();
         }
 
@@ -363,6 +398,14 @@ namespace EyeCare
             if (level < 0xa000) throw new Exception("顯示晶片太舊（需要 Direct3D 10 以上）");
             Guid iidDev = Dx.IID_IDXGIDevice;
             Dx.Check(Marshal.QueryInterface(device, ref iidDev, out dxgiDevice), "IDXGIDevice");
+            // 顯示卡預設最多先排 3 格畫面才顯示，拖視窗時會覺得黏黏的；只排 1 格
+            Guid iidDev1 = Dx.IID_IDXGIDevice1;
+            IntPtr dev1;
+            if (Marshal.QueryInterface(device, ref iidDev1, out dev1) >= 0)
+            {
+                Dx.Fn<Dx.UintFn>(dev1, 12 /* SetMaximumFrameLatency */)(dev1, 1);
+                Marshal.Release(dev1);
+            }
 
             OpenDuplication();
             var dd = new Dx.OUTDUPL_DESC();
@@ -644,7 +687,7 @@ float4 fin(VO i) : SV_Target
             psSetSRV(context, 0, 2, new[] { srvDesk, srv2 });
             draw(context, 3, 0);
             psSetSRV(context, 0, 2, none);
-            int hr = present(swapChain, 1, 0);
+            int hr = present(swapChain, 0, 0);   // 不等垂直同步：畫好就交給系統，下一次合成就用上（合成畫面不會有撕裂）
             if (hr < 0) Dx.Check(hr, "Present");
         }
 
@@ -675,6 +718,7 @@ float4 fin(VO i) : SV_Target
         public static readonly Guid IID_IDXGIFactory2 = new Guid("50c83a1c-e072-4c48-87b0-3630fa36a6d0");
         public static readonly Guid IID_IDXGIOutput1 = new Guid("00cddea8-939b-4b83-a340-a685226666cc");
         public static readonly Guid IID_IDXGIDevice = new Guid("54ec77fa-1377-44e6-8c32-88fd5f44c84c");
+        public static readonly Guid IID_IDXGIDevice1 = new Guid("77db970f-6276-48ba-ba28-070143b4392c");
         public static readonly Guid IID_ID3D11Texture2D = new Guid("6f15aaf2-d208-4e89-9ab4-489535d34f9c");
         public static readonly Guid IID_IDCompositionDevice = new Guid("c37ea93a-e7aa-450d-b16f-9746cb0407f3");
 
@@ -838,6 +882,7 @@ float4 fin(VO i) : SV_Target
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void DuplDescFn(IntPtr self, out OUTDUPL_DESC desc);
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate int AcquireFn(IntPtr self, uint timeoutMs, out FRAME_INFO info, out IntPtr resource);
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate int HrFn(IntPtr self);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate int UintFn(IntPtr self, uint value);
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void VoidFn(IntPtr self);
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate int CreateSCForCompositionFn(IntPtr self, IntPtr device, ref SWAP_CHAIN_DESC1 desc, IntPtr restrictTo, out IntPtr swapChain);
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate int PresentFn(IntPtr self, uint syncInterval, uint flags);

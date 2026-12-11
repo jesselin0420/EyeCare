@@ -1345,16 +1345,19 @@ namespace EyeCare
         const int Border = 3;
         public readonly IntPtr Target;
         public readonly bool ColorKind;   // true＝恢復彩色，false＝反轉
-        readonly int dx, dy, w, h;        // 相對於目標視窗左上角
+        readonly int dx, dy, w, h;        // 相對於目標視窗左上角（框選當時的 DPI）
+        readonly int dpi;
         IntPtr memDC, bmp, oldBmp, dibBits;
         int bufW, bufH;
         bool shown, frameDrawn;
 
+        // 要在 DpiScope 裡建立
         public RegionHost(IntPtr target, bool colorKind, int dx, int dy, int w, int h)
         {
             Target = target;
             ColorKind = colorKind;
             this.dx = dx; this.dy = dy; this.w = w; this.h = h;
+            dpi = RegionGeometry.WindowDpi(target);
             CreateHandle(new CreateParams
             {
                 Caption = "EyeCare 區塊",
@@ -1366,19 +1369,13 @@ namespace EyeCare
 
         public RegionSpec Spec()
         {
-            return new RegionSpec { Target = Target, Dx = dx, Dy = dy, W = w, H = h, Color = ColorKind };
+            return new RegionSpec { Target = Target, Dx = dx, Dy = dy, W = w, H = h, Color = ColorKind, Dpi = dpi };
         }
 
         // 目標視窗看得到的時候，區塊目前在螢幕上的位置
         public bool GetScreenRect(out Rectangle r)
         {
-            r = Rectangle.Empty;
-            Native.RECT wr;
-            if (!Native.IsWindowVisible(Target) || Native.IsIconic(Target) || IsCloaked(Target) || !Native.GetWindowRect(Target, out wr))
-                return false;
-            int x = wr.Left + dx, y = wr.Top + dy;
-            r = new Rectangle(x, y, Math.Min(w, wr.Right - x), Math.Min(h, wr.Bottom - y));
-            return r.Width > 0 && r.Height > 0;
+            return RegionGeometry.TargetArea(Spec(), out r);
         }
 
         // show：要不要顯示（反轉區塊在外面已經反轉、或螢幕暫時恢復彩色時不顯示）
@@ -1466,13 +1463,6 @@ namespace EyeCare
             Native.DeleteDC(memDC);
             memDC = bmp = oldBmp = dibBits = IntPtr.Zero;
             bufW = bufH = 0;
-        }
-
-        static bool IsCloaked(IntPtr hwnd)   // 在別的虛擬桌面
-        {
-            int cloaked;
-            try { return Native.DwmGetWindowAttribute(hwnd, 14 /* DWMWA_CLOAKED */, out cloaked, 4) == 0 && cloaked != 0; }
-            catch (DllNotFoundException) { return false; }
         }
 
         static bool IsTopmost(IntPtr hwnd)
@@ -1741,6 +1731,11 @@ namespace EyeCare
         public struct SIZE { public int cx, cy; }
 
         [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr ctx);
+        [DllImport("user32.dll")] public static extern IntPtr GetWindowDpiAwarenessContext(IntPtr hWnd);
+        [DllImport("user32.dll")] public static extern int GetAwarenessFromDpiAwarenessContext(IntPtr ctx);
+        [DllImport("user32.dll")] public static extern int GetDpiForWindow(IntPtr hWnd);
+        [DllImport("user32.dll")] public static extern IntPtr MonitorFromWindow(IntPtr hWnd, uint flags);
+        [DllImport("shcore.dll")] public static extern int GetDpiForMonitor(IntPtr monitor, int type, out uint dpiX, out uint dpiY);
         [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr hWnd);
         [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr hWnd, IntPtr hdc);
         [DllImport("gdi32.dll")] public static extern IntPtr CreateCompatibleDC(IntPtr hdc);
