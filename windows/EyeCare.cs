@@ -718,16 +718,29 @@ namespace EyeCare
 
         float? MeasureForeground()
         {
-            IntPtr hwnd = ActiveWindow();
-            var cn = new StringBuilder(64);
-            if (hwnd != IntPtr.Zero) Native.GetClassName(hwnd, cn, cn.Capacity);
-            measuredClass = cn.Length > 0 ? cn.ToString() : "無";
-            if (measuredClass.Length > 16) measuredClass = measuredClass.Substring(0, 16);
-            if (hwnd == IntPtr.Zero || Native.IsIconic(hwnd)) return null;
-            Native.RECT r;
-            if (!Native.GetWindowRect(hwnd, out r)) return null;
-            Rectangle rect = Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom);
-            rect.Intersect(SystemInformation.VirtualScreen);
+            // 前景是桌面、或上一個視窗已經縮小（例如按 Win+D 回到桌面）→ 量整個螢幕看得到的東西
+            var fc = new StringBuilder(64);
+            IntPtr fg = Native.GetForegroundWindow();
+            if (fg != IntPtr.Zero) Native.GetClassName(fg, fc, fc.Capacity);
+            bool desktop = fc.ToString() == "Progman" || fc.ToString() == "WorkerW";
+            IntPtr hwnd = desktop ? IntPtr.Zero : ActiveWindow();
+            Rectangle rect;
+            if (hwnd == IntPtr.Zero || Native.IsIconic(hwnd))
+            {
+                measuredClass = desktop ? "桌面" : "整個螢幕";
+                rect = SystemInformation.VirtualScreen;
+            }
+            else
+            {
+                var cn = new StringBuilder(64);
+                Native.GetClassName(hwnd, cn, cn.Capacity);
+                measuredClass = cn.ToString();
+                if (measuredClass.Length > 16) measuredClass = measuredClass.Substring(0, 16);
+                Native.RECT r;
+                if (!Native.GetWindowRect(hwnd, out r)) return null;
+                rect = Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom);
+                rect.Intersect(SystemInformation.VirtualScreen);
+            }
             if (rect.Width < 32 || rect.Height < 32) return null;
 
             // 整個視窗截一張，切成小格（大約 40 像素一格），算「淺色的格子」佔多少面積
