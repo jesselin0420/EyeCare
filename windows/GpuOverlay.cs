@@ -44,7 +44,9 @@ namespace EyeCare
             var o = new GpuOverlay();
             try
             {
-                var outputs = Dx.ListOutputs();
+                // 要用實際像素：程式本身沒有宣告支援高 DPI，不這樣做的話縮放 150% 時拿到的螢幕大小只有 2/3
+                List<Dx.OutputInfo> outputs;
+                using (new DpiScope()) outputs = Dx.ListOutputs();
                 if (outputs.Count == 0) { error = "找不到螢幕"; return null; }
                 foreach (var info in outputs)
                 {
@@ -589,11 +591,14 @@ float4 fin(VO i) : SV_Target
                             {
                                 OUTPUT_DESC d;
                                 if (Fn<OutputDescFn>(op, 7)(op, out d) >= 0 && d.Attached != 0)
-                                    list.Add(new OutputInfo
-                                    {
-                                        Adapter = (int)a, Output = (int)o, Rotation = d.Rotation,
-                                        Rect = Rectangle.FromLTRB(d.Left, d.Top, d.Right, d.Bottom),
-                                    });
+                                {
+                                    var rect = Rectangle.FromLTRB(d.Left, d.Top, d.Right, d.Bottom);
+                                    // 再跟系統確認一次這個螢幕的實際像素位置（呼叫的人要在 DpiScope 裡）
+                                    var mi = new MONITORINFO { cbSize = Marshal.SizeOf(typeof(MONITORINFO)) };
+                                    if (d.Monitor != IntPtr.Zero && GetMonitorInfo(d.Monitor, ref mi))
+                                        rect = Rectangle.FromLTRB(mi.Left, mi.Top, mi.Right, mi.Bottom);
+                                    list.Add(new OutputInfo { Adapter = (int)a, Output = (int)o, Rotation = d.Rotation, Rect = rect });
+                                }
                             }
                             finally { Marshal.Release(op); }
                         }
@@ -627,6 +632,16 @@ float4 fin(VO i) : SV_Target
         public static extern int D3DCompile(byte[] src, UIntPtr size, string name, IntPtr defines, IntPtr include,
             string entry, string target, uint flags1, uint flags2, out IntPtr code, out IntPtr errors);
         [DllImport("user32.dll")] public static extern bool SetWindowDisplayAffinity(IntPtr hwnd, uint affinity);
+        [DllImport("user32.dll")] public static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFO info);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MONITORINFO
+        {
+            public int cbSize;
+            public int Left, Top, Right, Bottom;
+            public int WorkLeft, WorkTop, WorkRight, WorkBottom;
+            public uint Flags;
+        }
         [DllImport("user32.dll")] public static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint key, byte alpha, uint flags);
         [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd, int cmd);
         [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
