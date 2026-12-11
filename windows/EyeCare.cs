@@ -718,7 +718,8 @@ namespace EyeCare
 
         float? MeasureForeground()
         {
-            // 前景是桌面、或上一個視窗已經縮小（例如按 Win+D 回到桌面）→ 量整個螢幕看得到的東西
+            // 前景是桌面、或上一個視窗已經縮小（例如按 Win+D 回到桌面）→ 量滑鼠所在的那個螢幕
+            // （有延伸螢幕時不能量全部：另一個螢幕上的深色程式會把淺色面積拉低）
             var fc = new StringBuilder(64);
             IntPtr fg = Native.GetForegroundWindow();
             if (fg != IntPtr.Zero) Native.GetClassName(fg, fc, fc.Capacity);
@@ -727,8 +728,10 @@ namespace EyeCare
             Rectangle rect;
             if (hwnd == IntPtr.Zero || Native.IsIconic(hwnd))
             {
-                measuredClass = desktop ? "桌面" : "整個螢幕";
-                rect = SystemInformation.VirtualScreen;
+                measuredClass = desktop ? "桌面" : "這個螢幕";
+                Native.POINT pt;
+                rect = Native.GetCursorPos(out pt) ? Screen.FromPoint(new Point(pt.X, pt.Y)).Bounds
+                                                   : SystemInformation.VirtualScreen;
             }
             else
             {
